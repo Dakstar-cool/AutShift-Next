@@ -9,16 +9,16 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
     exit 2
 fi
 
-# Lima v2.3.2 selects QEMU TCG for foreign guest architectures, even with HVF available.
+# Reproduce the same Ubuntu image on both Macs. Lima v2.3.2 selects QEMU
+# TCG for a foreign architecture or when the host cannot use HVF.
 # https://github.com/lima-vm/lima/blob/v2.3.2/pkg/driver/qemu/qemu.go#L1230-L1255
 # Digests from https://github.com/lima-vm/lima/releases/expanded_assets/v2.3.2
+arch=x86_64
 case "${RUNNER_ARCH:-}:$(uname -m)" in
     ARM64:arm64)
-        arch=x86_64
         sha=40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51
         ;;
     X64:x86_64)
-        arch=aarch64
         sha=ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f
         ;;
     *) echo "Unexpected host architecture." >&2; exit 2 ;;
@@ -94,7 +94,7 @@ GUEST
 # Copy only the trusted runtime and probes through SSH stdin.
 COPYFILE_DISABLE=1 tar -cf - tests/probe_limits.py tests/test_planning.py \
     skills/autshift/scripts/*.py | guest /bin/tar -xf - -C /opt/autshift
-printf 'Host %s %s, emulated Linux guest %s\n' "$(uname -s)" "$(uname -m)" "$arch"
+printf 'Host %s %s, Linux guest %s\n' "$(uname -s)" "$(uname -m)" "$arch"
 uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
     --limactl "$limactl" --instance "$instance" --guest-probe /opt/autshift/tests/probe_limits.py \
     -- --cgroup-root /sys/fs/cgroup/user.slice/user-1001.slice/autshift-probe.service |

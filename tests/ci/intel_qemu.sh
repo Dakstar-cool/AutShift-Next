@@ -60,5 +60,5 @@ brew info --json=v2 qemu | jq -e '
     any(.formulae[0].installed[]; .version == "11.1.0" and .poured_from_bottle == true)
 ' >/dev/null
 qemu-img --version
-qemu-system-aarch64 --version
-qemu-system-aarch64 -accel help | grep -Fx tcg
+qemu-system-x86_64 --version
+qemu-system-x86_64 -accel help | grep -Fx tcg
