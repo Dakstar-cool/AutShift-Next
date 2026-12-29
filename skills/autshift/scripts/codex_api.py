@@ -18,6 +18,13 @@ import time
 
 _LIMIT = 8 * 1024 * 1024
 _TERMINAL = ("completed", "failed", "interrupted")
+# Only omit incremental display payloads. Complete items, approvals, lifecycle
+# notifications, usage and the final turn receipt still travel independently.
+_ITEM_DELTAS = (
+    "item/agentMessage/delta", "item/plan/delta",
+    "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
+    "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
+)
 _COUNTERS = ("totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
              "outputTokens", "reasoningOutputTokens")
 _READ_ONLY = {"type": "readOnly", "networkAccess": False}
@@ -39,6 +46,15 @@ class _Rejected(RuntimeError):
 
 class _MethodUnavailable(_Rejected):
     """The peer explicitly rejected an unknown RPC method."""
+
+
+class _InvalidCapabilities(_Rejected):
+    """A matching invalid-params reply to initialize, before any work is requested."""
+
+
+def _check_effort(value):
+    if value is not None and (type(value) is not str or value not in ("low", "medium", "high")):
+        raise ValueError("use low, medium or high reasoning effort")
 
 
 def _seconds(value):
@@ -112,6 +128,11 @@ def _reader(stream, inbox, overflow):
                                 parse_constant=_invalid_constant)
             if not isinstance(packet, dict):
                 raise ValueError("invalid frame")
+            # Older servers can ignore the opt-out. Validate the entire frame
+            # before dropping it, and never discard a server request with an ID.
+            if (packet.get("method") in _ITEM_DELTAS and isinstance(packet.get("params"), dict)
+                    and "id" not in packet and "result" not in packet and "error" not in packet):
+                continue
         except (OSError, ValueError, RecursionError):
             packet = None
         try:
@@ -201,8 +222,15 @@ class Client:
         self._notes = deque(maxlen=32)
         threading.Thread(target=_reader, args=(proc.stdout, self._inbox, self._overflow), daemon=True).start()
         end = time.monotonic() + self.timeout
-        self._rpc("initialize", {"clientInfo": {"name": "autshift", "title": "AutShift",
-                                               "version": "1"}, "capabilities": None}, end)
+        info = {"name": "autshift", "title": "AutShift", "version": "1"}
+        capabilities = {"experimentalApi": False, "requestAttestation": False,
+                        "optOutNotificationMethods": list(_ITEM_DELTAS)}
+        try:
+            self._rpc("initialize", {"clientInfo": info, "capabilities": capabilities}, end)
+        except _InvalidCapabilities:
+            # A strict older server may only accept the previous handshake.
+            # Never retry ambiguous replies, timeouts or a turn/start request.
+            self._rpc("initialize", {"clientInfo": info, "capabilities": None}, end)
         self._send({"method": "initialized"}, end)
 
     def _send(self, packet, end):
@@ -297,7 +325,10 @@ class Client:
             if type(msg.get("id")) is not int or msg["id"] != self._serial:
                 raise RuntimeError("unexpected Codex response identifier")
             if "error" in msg:
-                if isinstance(msg["error"], dict) and msg["error"].get("code") == -32601:
+                code = msg["error"].get("code") if isinstance(msg["error"], dict) else None
+                if method == "initialize" and type(code) is int and code == -32602 and "result" not in msg:
+                    raise _InvalidCapabilities("Codex initialization parameters rejected")
+                if code == -32601:
                     raise _MethodUnavailable("Codex RPC unavailable")
                 raise _Rejected(f"Codex rejected {method}")
             if not isinstance(msg.get("result"), dict):
@@ -323,8 +354,9 @@ class Client:
         servers = config["config"].get("mcp_servers", {})
         return [key for key, cfg in servers.items() if cfg.get("enabled") is not False]
 
-    def catalog_model(self, requested=None):
+    def catalog_model(self, requested=None, *, effort=None):
         """Only select visible models reported for this account, never the global profile."""
+        _check_effort(effort)
         cursor = None
         for _ in range(10):
             page = self._rpc("model/list", {"includeHidden": False, "limit": 100, "cursor": cursor})
@@ -333,6 +365,13 @@ class Client:
                     continue
                 if (requested is None and entry.get("isDefault") is True
                         or requested is not None and entry["model"] == requested):
+                    if effort is not None:
+                        supported = entry.get("supportedReasoningEfforts")
+                        if (not isinstance(supported, list)
+                                or not all(isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str)
+                                           for item in supported)
+                                or not any(item["reasoningEffort"] == effort for item in supported)):
+                            raise RuntimeError("requested reasoning effort unavailable for the selected model")
                     return _id(entry["model"])
             cursor = page.get("nextCursor")
             if not cursor:
@@ -447,8 +486,9 @@ class Client:
         self._notes.clear()
         self._usage = None
 
-    def start(self, thread, prompt, *, collect_usage=False):
+    def start(self, thread, prompt, *, collect_usage=False, effort=None):
         """Optionally measure the first turn of a new thread opened by this client."""
+        _check_effort(effort)
         if _id(thread) not in self._dirs:
             raise ValueError("open the worker thread before starting a turn")
         if self._review_directory is not None and (thread != self._review or thread not in self._fresh):
@@ -470,6 +510,8 @@ class Client:
             "sandboxPolicy": _write_policy(root) if writable else _READ_ONLY,
             "approvalPolicy": "never", "approvalsReviewer": "user",
         }
+        if effort is not None:
+            request["effort"] = effort
         # A lost reply can still mean the server started a turn. Consume
         # freshness before sending and discard any provisional counts on error.
         self._fresh.discard(thread)
@@ -524,16 +566,17 @@ class Client:
         self._rpc("turn/interrupt", {"threadId": _id(thread), "turnId": _id(turn)}, _end)
 
     def _history(self, thread, turn, end):
+        """Return the matching verdict and whether a live turn was confirmed."""
         try:
             items = self.read(thread, _end=end)["turns"]
         except _Rejected:
-            return None
+            return None, False
         found = [item for item in items if isinstance(item, dict) and item.get("id") == turn]
         if len(found) > 1:
             raise RuntimeError("ambiguous Codex turn history")
         if found and found[0].get("status") != "inProgress":
-            return _outcome(found[0])
-        return None
+            return _outcome(found[0]), False
+        return None, bool(found)
 
     def _control_rpc(self, method, params, thread, turn, end):
         try:
@@ -541,7 +584,7 @@ class Client:
         except _Rejected:
             # A turn can finish between polling and delivery. A rejected request
             # is never acknowledged, even if the terminal state can be reconciled.
-            outcome = self._history(thread, turn, end)
+            outcome, _ = self._history(thread, turn, end)
             if outcome:
                 return None, outcome
             raise
@@ -558,24 +601,43 @@ class Client:
             return verdict
 
         end = stop_at + 5
-        check_at = time.monotonic() + 2
+        interval = 2
+        check_at = time.monotonic() + interval
         control_at = 0
         stopping = False
         text = ""
-        while True:
-            _left(end)
+
+        def observed():
+            nonlocal text
             terminal = None
             for tid, uid, result, message in self._notes:
                 if (tid, uid) != target:
                     continue
                 if result is not None:
-                    terminal = _outcome(result)
+                    verdict = _outcome(result)
+                    if terminal and terminal["status"] != verdict["status"]:
+                        raise RuntimeError("conflicting Codex terminal notifications")
+                    terminal = verdict
                 elif message:
                     text = message
+            return terminal
+
+        while True:
+            _left(end)
+            terminal = observed()
             now = time.monotonic()
             # Keep the control channel available near the stop deadline.
             if terminal or (now >= check_at and (stopping or now + self.timeout < stop_at)):
-                history = self._history(thread, turn, end)
+                history, active = self._history(thread, turn, end)
+                # The RPC itself can consume a completion before its own reply.
+                # A stale in-progress snapshot needs immediate reconciliation.
+                latest = observed()
+                if latest and not terminal:
+                    if not history:
+                        continue
+                    terminal, now = latest, time.monotonic()
+                if latest and latest["status"] != terminal["status"]:
+                    raise RuntimeError("conflicting Codex terminal notifications")
                 if terminal and history and history["status"] != terminal["status"]:
                     raise RuntimeError("Codex terminal status disagrees with history")
                 if history or terminal:
@@ -583,7 +645,12 @@ class Client:
                     verdict["text"] = verdict["text"] or (terminal or {}).get("text") or text
                     # A slow history read must not turn an on-time notification into a timeout.
                     return finish(verdict, now if terminal else time.monotonic())
-                check_at = time.monotonic() + 2
+                # A full thread/read grows with every item. Back off only for
+                # confirmed in-progress turns. Keep the last polling opportunity
+                # before the control channel must be reserved for interruption.
+                interval = min(8, interval * 2) if active and not stopping else 2
+                now = time.monotonic()
+                check_at = now + min(interval, max(2, stop_at - self.timeout - now - 2))
             if stopping:
                 action = None
             elif time.monotonic() >= stop_at:
@@ -607,6 +674,7 @@ class Client:
                 if action == "interrupt":
                     _acknowledge(acknowledged, "interrupt")
                 stopping = True
+                check_at = min(check_at, time.monotonic() + 2)
                 continue
             if isinstance(action, dict) and action.keys() == {"steer"}:
                 reply, terminal = self._control_rpc(
@@ -620,6 +688,14 @@ class Client:
                 continue
             if action is not None:
                 raise ValueError("invalid worker control")
-            delay = 0.2 if stopping else min(0.2, max(0, stop_at - time.monotonic()))
+            if stopping:
+                delay = 0.2
+            else:
+                # The inbox wakes immediately for notifications and approvals.
+                # Only a separate control source needs a 200 ms timer.
+                wake = check_at if check_at + self.timeout < stop_at else stop_at
+                delay = max(0, wake - time.monotonic())
+                if control is not None:
+                    delay = min(0.2, delay)
             if self._receive(end, poll=delay) is not None:
                 raise RuntimeError("unexpected Codex response outside request")

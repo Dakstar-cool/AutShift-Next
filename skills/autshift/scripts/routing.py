@@ -7,28 +7,34 @@ import ledger
 
 
 MODES = ("orchestrated", "auto", "direct")
+EFFORTS = ("low", "medium", "high")
 
 
 def setup(store):
     store.db.execute("""CREATE TABLE IF NOT EXISTS dispatch_execution (
         attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
         compact INTEGER NOT NULL DEFAULT 0 CHECK(compact IN (0,1)),
-        context TEXT, receipt TEXT
+        context TEXT, receipt TEXT, effort TEXT
     )""")
+    if not any(row[1] == "effort" for row in store.db.execute("PRAGMA table_info(dispatch_execution)")):
+        store.db.execute("ALTER TABLE dispatch_execution ADD COLUMN effort TEXT")
 
 
-def configure(store, attempt, compact, context):
-    if compact or context:
-        store.db.execute("""INSERT INTO dispatch_execution(attempt,compact,context)
-                            VALUES(?,?,?)""", (attempt, int(compact), ledger.encode(context) if context else None))
+def configure(store, attempt, compact, context, effort=None):
+    if effort is not None and effort not in EFFORTS:
+        raise ValueError("invalid reasoning effort")
+    if compact or context or effort:
+        store.db.execute("""INSERT INTO dispatch_execution(attempt,compact,context,effort)
+                            VALUES(?,?,?,?)""", (attempt, int(compact),
+                                                 ledger.encode(context) if context else None, effort))
 
 
 def options(store, attempt):
-    row = store.db.execute("SELECT compact,context FROM dispatch_execution WHERE attempt=?",
+    row = store.db.execute("SELECT compact,context,effort FROM dispatch_execution WHERE attempt=?",
                            (attempt,)).fetchone()
     if not row:
         return {}
-    return {"compact": bool(row["compact"]),
+    return {"compact": bool(row["compact"]), "effort": row["effort"],
             "saved_bytes": json.loads(row["context"])["saved_bytes"] if row["context"] else 0}
 
 
@@ -40,6 +46,8 @@ def describe(store, attempt):
     if not row:
         return None
     receipt = json.loads(row["receipt"]) if row["receipt"] else {}
+    if "effort" in row.keys() and row["effort"] is not None:
+        receipt["effort"] = row["effort"]
     return dict(compact=bool(row["compact"]), context=json.loads(row["context"]) if row["context"] else None,
                 **receipt)
 
@@ -61,6 +69,20 @@ def record(store, attempt, decision, lease, prompt, work):
     store.db.execute("""INSERT INTO dispatch_execution(attempt,receipt) VALUES(?,?)
                         ON CONFLICT(attempt) DO UPDATE SET receipt=excluded.receipt""",
                      (attempt, ledger.encode(receipt)))
+
+
+def timing(preparing, starting, opening, sending, answered, closed):
+    """Elapsed milliseconds from dispatch through worker release, excluding tests."""
+    marks = (preparing, starting, opening, sending, answered, closed)
+    fields = ("worktree", "startup", "thread", "turn", "close")
+    return {key: round((end - begin) / 1e6, 3) for key, begin, end in zip(fields, marks, marks[1:])}
+
+
+def record_timing(store, attempt, elapsed):
+    row = store.db.execute("SELECT receipt FROM dispatch_execution WHERE attempt=?", (attempt,)).fetchone()
+    receipt = json.loads(row["receipt"])
+    receipt["timing_ms"] = elapsed
+    store.db.execute("UPDATE dispatch_execution SET receipt=? WHERE attempt=?", (ledger.encode(receipt), attempt))
 
 
 def _reason(store, args):

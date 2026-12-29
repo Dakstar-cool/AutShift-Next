@@ -55,6 +55,7 @@ class RoutingTests(unittest.TestCase):
                                poll=lambda: None, stdin=io.BytesIO(), stdout=io.BytesIO(), wait=Mock())
         client.catalog_model.return_value = "test"
         client.enabled_servers.return_value = []
+        client.usage.return_value = None
         client.open.side_effect = lambda cwd, prior, **kw: prior or f"thread{len(self.sent)}"
 
         def start(thread, text, **kw):
@@ -91,6 +92,46 @@ class RoutingTests(unittest.TestCase):
 
     def result(self, name):
         return dispatcher.run(self.cli("result", "--attempt", name))
+
+    def test_effort_is_per_attempt_and_does_not_leak_on_reuse(self):
+        self.submit("a", "--effort", "low")
+        self.submit("b")
+        self.assertEqual(self.result("a")["execution"]["effort"], "low")
+        self.serve("auto", "--reuse-process", "--usage")
+        client, = self.clients
+        self.assertEqual([call.kwargs for call in client.catalog_model.call_args_list],
+                         [{"effort": "low"}, {}])
+        self.assertEqual([call.kwargs for call in client.start.call_args_list],
+                         [{"effort": "low", "collect_usage": True}, {"collect_usage": True}])
+        first, second = [self.result(attempt)["execution"] for attempt in "ab"]
+        self.assertEqual(first["effort"], "low")
+        self.assertNotIn("effort", second)
+        for receipt in (first, second):
+            timing = receipt["timing_ms"]
+            self.assertEqual(set(timing), {"worktree", "startup", "thread", "turn", "close"})
+            self.assertTrue(all(isinstance(t, (int, float)) and t >= 0 for t in timing.values()))
+
+    def test_legacy_execution_receipt_survives_additive_upgrade(self):
+        self.submit("a", "--compact", edit=True)
+        with ledger.session(self.db) as store:
+            store.db.execute("ALTER TABLE dispatch_execution RENAME TO new_execution")
+            store.db.execute("""CREATE TABLE dispatch_execution (
+                attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
+                compact INTEGER NOT NULL DEFAULT 0, context TEXT, receipt TEXT)""")
+            store.db.execute("""INSERT INTO dispatch_execution
+                                SELECT attempt,compact,context,receipt FROM new_execution""")
+            store.db.execute("DROP TABLE new_execution")
+        self.assertTrue(self.result("a")["execution"]["compact"])
+        self.submit("b", "--effort", "medium")
+        self.assertEqual(self.result("b")["execution"]["effort"], "medium")
+        self.assertNotIn("effort", self.result("a")["execution"])
+        with ledger.session(self.db) as store:
+            routing.setup(store)
+            self.assertTrue(routing.options(store, "a")["compact"])
+
+    def test_phase_measurements_are_elapsed_intervals(self):
+        actual = routing.timing(10, 1000010, 3000010, 6000010, 10000010, 15000010)
+        self.assertEqual(actual, {"worktree": 1, "startup": 2, "thread": 3, "turn": 4, "close": 5})
 
     def test_auto_direct_preserves_exact_brief_and_takes_no_executor(self):
         body = "def chosen():\n    return 'λ'\n"
@@ -210,6 +251,7 @@ class RoutingTests(unittest.TestCase):
             dispatcher.execute(self.cli("serve", *self.service), work)
             check.assert_called_once()
         detail = self.result("a")["execution"]
+        self.assertIn("timing_ms", detail)
         self.assertLess(detail["sent_bytes"], detail["full_bytes"])
         self.assertIn("tests/test_file.py", self.sent[0])
         self.assertIn("target.py", self.sent[0])

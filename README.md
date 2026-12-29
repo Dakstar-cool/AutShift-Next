@@ -138,6 +138,8 @@ Use the [read-only workflow](skills/autshift/references/dispatcher.md) to submit
 
 The [execution guide](skills/autshift/references/execution.md) shows how to attach selected files, lines or Python definitions to a brief. With `--execution auto --drain --jobs 1`, the dispatcher can run a single independent task synchronously. For consecutive read-only reviews, `--reuse-process` can keep one server while opening a new chat for each task. These options are off by default. Inspect `execution` in the attempt's `result`.
 
+Set `--effort low`, `medium` or `high` for one attempt with `submit`, `submit-edit` or `edit_cycle.py`. AutShift checks support before opening the chat. Use `result` → `execution.timing_ms` to separate startup from the model turn. The [startup comparison](skills/autshift/references/execution.md#compare-app-server-startup) uses your signed-in Codex without opening a chat. MCP server names can appear in process arguments when AutShift disables them.
+
 The default total budget is 25% CPU and 2048 MiB of memory. Worker turns require the normal ChatGPT sign-in in Codex on the execution host. For Lima, keep the login, checkout, tools and ledger in the same Linux guest. A single-slot FIFO review queue uses schema 2 or later. Timed reports are configured separately.
 
 The opt-in [Windows review](tests/live_dispatch.py) sends two source reviews to Codex and interrupts a follow-up. The [Linux and macOS review](tests/live_posix.py) compares a Codex analysis of the scheduler against locally computed decisions. Both use a signed-in ChatGPT account. See the [Windows walkthrough in Russian](docs/dispatcher.ru.md).

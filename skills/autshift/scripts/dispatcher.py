@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -52,6 +53,8 @@ def checks(cmd, *, required=True):
 def task_options(cmd):
     cmd.add_argument("--task", required=True)
     cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
+    cmd.add_argument("--effort", choices=routing.EFFORTS,
+                     help="request a supported reasoning effort for this attempt")
     cmd.add_argument("--context-file", action="append", metavar="PATH", help="attach approved UTF-8 source")
     cmd.add_argument("--context-lines", action="append", metavar="PATH:START-END",
                      help="select exact lines, 1-based inclusive, repeatable")
@@ -249,14 +252,48 @@ def server_args(exe):
     return argv
 
 
+def _mcp_hints(cwd):
+    """Use only the names of enabled servers in a small user config as disable hints.
+
+    Never use a project file as a hint source. The effective config/read is
+    mandatory even if no hints can be read or every hint appears to match.
+    """
+    import tomllib
+
+    try:
+        root = Path(os.environ["CODEX_HOME"]) if "CODEX_HOME" in os.environ else Path.home() / ".codex"
+        if not root.is_absolute() or root.is_symlink() or root.is_junction():
+            return ()
+        path = root / "config.toml"
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024
+                or path.resolve(strict=True).is_relative_to(Path(cwd).resolve(strict=True))):
+            return ()
+        with path.open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return ()
+        servers = tomllib.loads(raw.decode("utf-8-sig")).get("mcp_servers")
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return ()
+    if not isinstance(servers, dict) or len(servers) > 64:
+        return ()
+    return tuple(name for name, cfg in servers.items()
+                 if isinstance(cfg, dict) and cfg.get("enabled") is not False
+                 and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", name))
+
+
 @contextmanager
 def worker(args):
     """Codex merges config layers. Disable each configured MCP server by name."""
     import codex_api
     import process_host
 
-    argv = server_args(args.codex)
+    disabled = set(_mcp_hints(args.cwd))
     for retry in (False, True):
+        argv = server_args(args.codex)
+        for key in sorted(disabled):
+            argv.extend(("-c", f"mcp_servers.{key}.enabled=false"))
         with process_host.limited_process(argv, str(args.cwd),
                                           args.cpu_percent, args.memory_mib, **quota_options(args)) as proc:
             client = codex_api.Client(proc)
@@ -269,8 +306,9 @@ def worker(args):
                 return
             if retry or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", key) for key in enabled):
                 raise RuntimeError("worker MCP configuration could not be isolated")
-            for key in enabled:
-                argv.extend(("-c", f"mcp_servers.{key}.enabled=false"))
+            # Config layers can add more servers. Preserve every earlier
+            # override on the one permitted restart, before opening a chat.
+            disabled.update(enabled)
             proc.stdin.close()
             proc.wait(timeout=5)
 
@@ -287,17 +325,21 @@ def execute(args, work):
         if work.get("checks_only"):
             stage = "checks"
             return edit_jobs.run_saved(args, work)
+        preparing = time.perf_counter_ns()
         launch_args = copy(args)
         prompt = work["prompt"]
         if work.get("edit"):
             stage = "worktree"
             launch_args.cwd, prompt = edit_jobs.prepare(args, work)
             stage = "bootstrap"
+        starting = time.perf_counter_ns()
         with (nullcontext(shared) if shared else worker_reuse.Workers(worker)) as workers, \
                 workers.acquire(launch_args, reusable=reusable) as lease:
             proc, client = lease.proc, lease.client
             stage = "model"
-            model = client.catalog_model(work["model"])
+            effort = {"effort": work["effort"]} if work.get("effort") is not None else {}
+            model = client.catalog_model(work["model"], **effort)
+            opening = time.perf_counter_ns()
             stage = "thread"
             thread = client.open(str(launch_args.cwd), work["thread"], model=model,
                                  writable=bool(work.get("edit")))
@@ -316,13 +358,15 @@ def execute(args, work):
                 routing.record(store, attempt, decision, lease, prompt, work)
             stage = "start"
             measure = getattr(args, "usage", False) and not work["thread"]
-            turn = client.start(thread, prompt, **({"collect_usage": True} if measure else {}))
+            sending = time.perf_counter_ns()
+            turn = client.start(thread, prompt, **effort, **({"collect_usage": True} if measure else {}))
             with ledger.session(args.db) as store:
                 queue.bind(store, attempt, thread, turn)
             stage = "wait"
             with queue.control_reader(args.db, attempt) as control:
                 result = client.wait(thread, turn, args.timeout, control,
                                      lambda action: queue.acknowledge(args.db, attempt, action))
+            answered = time.perf_counter_ns()
             if work.get("diagnose") and result["status"] == "completed" and result.get("timed_out"):
                 import repair
                 with ledger.session(args.db) as store:
@@ -341,11 +385,13 @@ def execute(args, work):
                     clean = queue.job(store, attempt)["delivery"] is None and not queue.service(store)["shutdown"]
                 if clean:
                     lease.complete(thread, turn, result)
+        timing = routing.timing(preparing, starting, opening, sending, answered, time.perf_counter_ns())
         stage = "checks"
         outcome = edit_jobs.check(args, work, result) if work.get("edit") else None
-        if outcome and outcome["stage"] == "waiting":
-            return
         with ledger.session(args.db) as store:
+            routing.record_timing(store, attempt, timing)
+            if outcome and outcome["stage"] == "waiting":
+                return
             operations.finish(store, attempt, outcome["stage"] if outcome else result["status"])
             queue.finish(store, attempt, thread, turn, result["status"], result["text"],
                          result.get("error"))
@@ -607,7 +653,8 @@ def run(args):
             else:
                 result = queue.submit(store, args.task, args.plan, args.attempt, args.candidate,
                                       prompt, args.resume_from, args.model)
-            routing.configure(store, args.attempt, getattr(args, "compact", False), context)
+            routing.configure(store, args.attempt, getattr(args, "compact", False), context,
+                              getattr(args, "effort", None))
             if context:
                 result["context"] = context
             return result

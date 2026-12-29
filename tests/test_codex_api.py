@@ -564,6 +564,7 @@ class RepairTimeoutTests(unittest.TestCase):
                 client = MagicMock()
                 worker.return_value.__enter__.return_value = (MagicMock(), client)
                 store = session.return_value.__enter__.return_value
+                store.db.execute.return_value.fetchone.return_value = {"receipt": "{}"}
                 result = {"status": "completed", "text": "finished"}
                 if late:
                     result["timed_out"] = True

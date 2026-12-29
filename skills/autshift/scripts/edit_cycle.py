@@ -96,7 +96,7 @@ def run(args):
             store.apply(plan)
             queue.setup(store, args.cwd)
             edit_jobs.submit(store, args, prompt, revision)
-            routing.configure(store, args.attempt, args.compact, context)
+            routing.configure(store, args.attempt, args.compact, context, args.effort)
             queue.reserve(store, args.token)
         queued = time.perf_counter_ns()
         service = dispatcher.execution_result(args, dispatcher.serve_locked(args))

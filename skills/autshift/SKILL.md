@@ -93,6 +93,8 @@ Use the lowest sufficient level given uncertainty, interactions between componen
 
 Use only levels supported by both the model and the tool. If the desired level is unavailable, choose the closest suitable combination within the stated limits. If the available models cannot handle the whole task, isolate a verifiable part and explain the limitation. Respect explicit restrictions on model substitution.
 
+For the [dispatcher and single edit cycle](references/execution.md#choose-reasoning-effort-for-one-attempt), use `--effort` only with `low`, `medium` or `high` on `submit`, `submit-edit` or `edit_cycle.py`. An unsupported request stops before the chat opens. Omitting the flag leaves the choice to the server, which may retain a resumed chat's setting. Automatic repairs do not copy this option by default.
+
 ## Start workers
 
 The [background dispatcher](references/dispatcher.md) supports read-only briefs and [parallel edits in Git worktrees](references/parallel.md). Use it when the user requests this mode and the approved plan and trusted checkout allow it. Workers require a normal ChatGPT sign-in in Codex on the execution host. Submit each task once through the queue. Do not duplicate it with a manual claim or a desktop chat. Keep the read-only default unless the user has authorized code changes and running local tests.

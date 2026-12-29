@@ -26,6 +26,12 @@ The synchronous path requires `--drain --jobs 1` with FIFO and exactly one ready
 
 The same ledger, resource limits, worker restrictions and verification rules apply. Edits still need `--allow-edits`, a clean Git base, a validated snapshot and the approved checks. Review and [integration](parallel.md) remain separate.
 
+## Choose reasoning effort for one attempt
+
+On `submit`, `submit-edit` or `edit_cycle.py`, add `--effort medium` to request a specific reasoning level. Allowed values are `low`, `medium` and `high`. You can also specify `--model` with an exact visible model ID. Before opening or resuming a chat the dispatcher checks the selected model against the account's catalog. If the catalog does not confirm the requested level, the attempt stops.
+
+Without `--effort`, AutShift omits the field from `turn/start`. A resumed chat may retain its previous level. Automatic repairs do not copy the original attempt's effort by default.
+
 ## Run one approved edit in one command
 
 Use [edit_cycle.py](../scripts/edit_cycle.py) when the user approves one isolated edit, the exact checks and creation of a new local branch. Work from a clean, trusted Git checkout with the usual Codex ChatGPT sign-in. Tests run with your account permissions. If you need manual review before integration, use [separate steps](parallel.md).
@@ -89,6 +95,20 @@ The [live AutShift check](../../../tests/live_reuse.py) asks two chats to review
 
 If the ChatGPT profile cannot be matched between reviews, the dispatcher prevents reuse. The server and its descendants may survive until server shutdown. Keep reuse off when you need separate process trees.
 
+## Compare App Server startup
+
+Before launching a worker, AutShift looks for MCP server names in `config.toml` under an absolute `CODEX_HOME` or, if unset, `~/.codex`. It uses safe names as hints to disable those servers on the command line. Names may be visible in process arguments. AutShift does not copy configuration values into those arguments.
+
+Each worker still checks the ChatGPT sign-in and reads the effective configuration for its working directory via `config/read`. If more enabled servers appear, AutShift can restart once with extra names and repeat the checks. The chat stays closed if isolation cannot be confirmed. The client also asks compatible servers to omit incremental display updates. It keeps final turn verification, usage notifications, steering and interruption.
+
+Run [server_start.py](../../../benchmarks/server_start.py) from the source repository root with two trusted `skills/autshift/scripts` directories and the exact visible model ID in `$model`. Both versions must report process launches. This uses a real signed-in Codex and may contact the service. It opens no chat and sends no turn.
+
+~~~powershell
+& $python -I -B benchmarks/server_start.py --baseline $baselineScripts --candidate $candidateScripts --codex $codex --cwd $repo --model $model --pairs 5 --cpu-percent 40 --memory-mib 1536
+~~~
+
+Each pair alternates which version runs first. Every sample starts a fresh worker without clearing system or profile caches. Compare `launches`, `start_seconds` through model selection, `close_seconds` for graceful shutdown and `total_seconds` in `runs` and `median`. On Linux add `--cgroup-root PATH` for hard limits. On native macOS or Linux without hard limits explicitly select `--portable`.
+
 ## Select context for a review or edit
 
 These options are repeatable on `submit`, `submit-edit` and `edit_cycle.py`. Paths are exact, relative to `--cwd`, with forward slashes. Review the selected content before submission. The dispatcher appends it to the brief as data with source labels. The worker can still read other files permitted by its sandbox.
@@ -118,7 +138,20 @@ Read the `execution` object returned by `result --attempt ID`. Submission can re
 |---|---|
 | `route`, `reason` | The selected path and why, such as `direct` with `single_task` or `orchestrated` with `batch`. |
 | `reused`, `process_id`, `launches` | Whether an existing server handled this attempt, its opaque identifier and the number of process launches. Reuse counts as zero launches. A restart to disable MCP servers counts as an additional launch. The identifier is separate from the OS `pid`. |
+| `effort` | Requested reasoning level when supplied. If absent, do not infer the effective level from the receipt. |
 | `sent_bytes`, `full_bytes`, `compact` | UTF-8 size of the prepared task message including any edit instructions, its size with full files and standard instructions, and whether the shorter edit instructions were selected. |
 | `context` | Counts of files and merged ranges, the original brief, source and selected byte counts, and the size of the labeled appendix. Without a selection this field can be `null`. |
 
 `context.before_bytes` measures the brief with those files included in full. `after_bytes` measures the brief with the actual selection. Both exclude the edit instructions. Their difference, `saved_bytes`, can be negative when many small ranges require extra labels. These byte counts exclude other model context. For token counts, opt in with `--usage` and inspect `schedule.usage` when available.
+
+### Read the worker timings
+
+In `result --attempt ID`, `execution.timing_ms` measures the worker stages in milliseconds. It excludes local tests. The top-level `timing_ms` from `edit_cycle.py` covers the wider cycle, including checks and integration.
+
+| Stage | What the interval includes |
+|---|---|
+| `worktree` | Preparing the edit checkout before acquiring a worker. |
+| `startup` | Acquiring the worker process and checking the model. |
+| `thread` | Opening or resuming the chat and recording it before sending the turn. |
+| `turn` | Calling `start` through confirmation by `wait`. |
+| `close` | Recording available usage and releasing the worker, which may remain available for reuse. |
