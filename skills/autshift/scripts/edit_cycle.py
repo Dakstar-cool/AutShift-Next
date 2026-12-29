@@ -2,7 +2,7 @@
 """Run one approved edit and retest it on a new local branch with one coordinator."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 from copy import copy
 import json
 import os
@@ -84,6 +84,7 @@ def _prepare(args):
     return plan, revision, prompt, context
 
 
+@worktrees.inspection_scope()
 def run(args):
     """Keep process isolation for the worker and each test. No retries on uncertain outcomes."""
     args = copy(args)
@@ -99,6 +100,9 @@ def run(args):
             edit_jobs.submit(store, args, prompt, revision)
             routing.configure(store, args.attempt, args.compact, context, args.effort, args.test_jobs)
             queue.reserve(store, args.token)
+            # Close both handles before releasing the service lock. Ordinary CLI
+            # requests and recovery still open their own independent connections.
+            args.db = guard.enter_context(closing(ledger.CycleLedger(args.db)))
         queued = time.perf_counter_ns()
         service = dispatcher.execution_result(args, dispatcher.serve_locked(args))
         with ledger.session(args.db, readonly=True) as store:

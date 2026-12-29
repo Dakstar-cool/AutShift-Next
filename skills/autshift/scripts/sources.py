@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read a saved Codex notification or observe HEAD in a trusted Git checkout."""
 
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,70 @@ def read_turn(path: Path, *, thread: str, turn: str) -> str:
     if error is not None and (not isinstance(error, dict) or not isinstance(error.get("message"), str)):
         raise ValueError("invalid turn error")
     return status
+
+
+# A single combined cycle can see the same local config from several checkouts.
+# Never reuse the contents of any file based on timestamp, size or inode alone.
+_EDIT_INPUTS = _EDIT_CONFIG + r"|^(include|includeif|extensions)\."
+_CONFIG_CACHE = ContextVar("edit_config", default=None)
+
+
+def _small_file(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        return None
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def _config_snapshot(root):
+    """Recognize plain main checkouts and Git's standard detached layout only."""
+    try:
+        marker = root / ".git"
+        if marker.is_dir():
+            common = marker
+        else:
+            pointer = _small_file(marker, 32768)
+            if not pointer or not pointer.startswith(b"gitdir: "):
+                return None
+            raw = pointer[8:].rstrip(b"\r\n")
+            if b"\n" in raw or b"\r" in raw:
+                return None
+            admin = Path(raw.decode("utf-8"))
+            if (not admin.is_absolute() or admin.parent.name != "worktrees"
+                    or admin.resolve(strict=True) != admin
+                    or _small_file(admin / "commondir", 64) not in (b"../..\n", b"../..\r\n")):
+                return None
+            common = admin.parent.parent
+        if (common.name != ".git" or common.resolve(strict=True) != common
+                or os.path.lexists(common / "commondir")):
+            return None
+        data = _small_file(common / "config", 65536)
+        return (common, data) if data else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _edit_config(root, run):
+    cache = _CONFIG_CACHE.get()
+    snapshot = _config_snapshot(root) if cache is not None else None
+    if snapshot and cache.get("verified") == snapshot:
+        return b"core.repositoryformatversion\0"
+    # Ask Git itself to identify included files (even inactive conditional
+    # includes) and worktree-specific settings. Never cache those layouts.
+    keys = run("config", "--null", "--name-only", "--get-regexp",
+               _EDIT_INPUTS if snapshot else _EDIT_CONFIG, missing_ok=True)
+    if snapshot and keys == b"core.repositoryformatversion\0" and snapshot == _config_snapshot(root):
+        cache["verified"] = snapshot
+    if keys:
+        if not keys.endswith(b"\0"):
+            raise ValueError("unconfirmed Git configuration")
+        names = [name for name in keys[:-1].split(b"\0")
+                 if not name.startswith((b"include.", b"includeif.", b"extensions."))]
+        if not set(names) <= _ROOT_KEYS:
+            raise ValueError("external Git filters or merge drivers are unsupported")
+        return b"".join(name + b"\0" for name in names)
+    return keys
 
 
 def git_candidate(path: Path, *, for_edit=False) -> str:
@@ -97,9 +162,7 @@ def git_candidate(path: Path, *, for_edit=False) -> str:
         ceiling = str(root.parent)
         if os.pathsep not in ceiling:
             env["GIT_CEILING_DIRECTORIES"] = ceiling
-        keys = run("config", "--null", "--name-only", "--get-regexp", _EDIT_CONFIG, missing_ok=True)
-        if keys and (not keys.endswith(b"\0") or not set(keys[:-1].split(b"\0")) <= _ROOT_KEYS):
-            raise ValueError("external Git filters or merge drivers are unsupported")
+        keys = _edit_config(root, run)
         # A normal local config identifies both a main checkout and a linked
         # worktree. Check an unusual or redirected root before touching files.
         prior = None

@@ -103,7 +103,7 @@ def integrate_locked(args, repo):
     branch = args.branch
     failure = "merge_rejected"
     try:
-        candidate = worktrees.integrate(repo, target, revision, commits)
+        candidate = worktrees.integrate(repo, target, revision, commits, reserved=True)
         failure = "test_runner_error"
         with ledger.session(args.db) as store:
             store.db.execute("UPDATE integrations SET stage='checking',candidate=? WHERE branch=?",

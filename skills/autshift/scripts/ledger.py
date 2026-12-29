@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-project SQLite ledger. All public mutations run inside write transactions."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from graphlib import TopologicalSorter
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
+from threading import get_ident
 
 import planning
 import verify
@@ -48,20 +51,70 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-@contextmanager
-def session(path: Path, *, initialize=False, readonly=False):
-    """Use a short transaction. Missing or foreign databases are never initialized implicitly."""
-    if initialize:
-        # Exclusive creation also protects existing empty files and symlinks.
-        with path.open("xb"):
-            pass
-    elif not path.is_file():
-        raise ValueError("expected an initialized ledger file")
+def _connect(path, readonly):
     mode = "ro" if readonly else "rw"
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True,
                          timeout=5, isolation_level=None)
     db.row_factory = sqlite3.Row
-    try:
+    return db
+
+
+class CycleLedger:
+    """Keep handles, never transactions, for one thread under the cycle's service lock."""
+
+    def __init__(self, path):
+        self.path = path
+        self.parent = path.parent
+        self._identity = path.lstat()
+        self._owner = get_ident()
+        self._idle = {}
+
+    def _verify(self):
+        if self._owner != get_ident():
+            raise Conflict("cycle ledger closed or owned by another thread")
+        info = self.path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not info.st_ino or not os.path.samestat(info, self._identity)):
+            raise Conflict("cycle ledger changed")
+
+    @contextmanager
+    def connection(self, readonly):
+        # A control reader can remain open while a separate writer claims a request.
+        self._verify()
+        db = self._idle.pop(readonly, None) or _connect(self.path, readonly)
+        try:
+            yield db
+        except BaseException:
+            db.close()  # Discard and roll back even when COMMIT itself failed.
+            raise
+        if readonly in self._idle or self._owner is None:
+            db.close()
+        else:
+            self._idle[readonly] = db
+
+    def close(self):
+        self._owner = None
+        for db in self._idle.values():
+            db.close()
+        self._idle.clear()
+
+
+@contextmanager
+def session(path: Path | CycleLedger, *, initialize=False, readonly=False):
+    """Use a short transaction. Missing or foreign databases are never initialized implicitly."""
+    if isinstance(path, CycleLedger):
+        if initialize:
+            raise Conflict("cannot reinitialize a cycle ledger")
+        connection = path.connection(readonly)
+    else:
+        if initialize:
+            # Exclusive creation also protects existing empty files and symlinks.
+            with path.open("xb"):
+                pass
+        elif not path.is_file():
+            raise ValueError("expected an initialized ledger file")
+        connection = closing(_connect(path, readonly))
+    with connection as db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
@@ -75,10 +128,9 @@ def session(path: Path, *, initialize=False, readonly=False):
               (SCHEMA, DISPATCH_SCHEMA, TEAM_SCHEMA)):
             raise ValueError("unknown ledger or unsupported schema version")
         yield Ledger(db)
+        if isinstance(path, CycleLedger):
+            path._verify()
         db.commit()
-    finally:
-        # Closing rolls back an unfinished transaction, including failed handoffs.
-        db.close()
 
 
 class Ledger:

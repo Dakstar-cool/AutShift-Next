@@ -79,6 +79,10 @@ $cycle = Join-Path (Split-Path -Parent $worker) 'edit_cycle.py'
 
 One Python coordinator replaces five CLI launches (`init`, `submit-edit`, `serve`, `result` and `integrate`). The App Server runs separately. Each unittest file still runs in its own process, first in the worker checkout and again in a fresh integration worktree. The command never retries, starts a repair chat, switches your checkout or pushes. A control request during the turn, a shutdown before integration or a timeout prevents automatic promotion.
 
+Within one run the coordinator reuses separate SQLite connections for reads and writes. Each ledger operation still has its own short transaction. The coordinator closes the connections before releasing the lock.
+
+For standard Git layouts, the coordinator can reuse a local configuration check when the file contents match byte for byte and there are no included settings. It can reuse file manifests with modes and object IDs for the duration of the cycle, keyed by immutable Git objects' full IDs. It always reads live checkout status, the index, `HEAD` and Git refs afresh. It verifies the source revision again immediately before creating the integration worktree.
+
 Automatic integration rejects overlap between `--allow-file` and the explicit input paths of approved check profiles. To change a test or a build manifest, use separate steps and review the changes before integration. Other edited files can still influence tests indirectly.
 
 Keep the JSON private. `result` records the attempt before integration, `service` records the dispatcher exit and `integration` is null if skipped. Exit code 0 requires `integration.stage` to be `integrated`. Inspect `timing_ms` for the three stages. Independent acceptance remains a separate step.
@@ -95,14 +99,29 @@ Only for an unfinished integration after the coordinator stops, run `& $python -
 
 ### Measure coordinator overhead offline
 
-Run the [benchmark](../../../benchmarks/edit_cycle.py) from the source repository root. Point `$baselineScripts` and `$candidateScripts` at trusted `skills/autshift/scripts` directories and `$lab` at a private temporary directory. Use the same scripts for both modes to isolate the effect of combining commands.
+Run the [benchmark](../../../benchmarks/edit_cycle.py) from the source repository root. Point `$baselineScripts` and `$candidateScripts` at trusted `skills/autshift/scripts` directories and `$lab` at a private temporary directory. The benchmark simulates the model, uses real Git and creates a fresh repository and ledger for every run. On POSIX it uses `--portable`.
+
+To compare two versions of `edit_cycle.py` in the same mode, run a paired series. The benchmark automatically alternates which version runs first.
+
+~~~powershell
+& $python -I -B benchmarks/edit_cycle.py --mode combined --baseline $baselineScripts --candidate $candidateScripts --lab $lab --pairs 5
+~~~
+
+The benchmark verifies the base commit, final Git tree, file contents in both worktrees and the results of all four unittest launches. It stops if the scripts change during the series. The JSON includes individual `runs`, a `median` for each metric and the `reduction_percent` relative to the baseline median. A negative percentage means the metric increased.
+
+- `git_calls` counts direct Git launches from Python during the cycle.
+- `wall_seconds` includes coordinator startup. Fixture setup and result verification happen outside the timed interval.
+- `prepare_seconds`, `edit_and_check_seconds` and `integration_seconds` measure the stages inside the coordinator.
+- `checks_seconds` measures both test batches together. `outside_checks_seconds` is total time minus those checks.
+
+To isolate the effect of combining commands, use the same scripts for both modes.
 
 ~~~powershell
 & $python -I -B benchmarks/edit_cycle.py --mode separate --scripts $baselineScripts --lab $lab --runs 1
 & $python -I -B benchmarks/edit_cycle.py --mode combined --scripts $candidateScripts --lab $lab --runs 1
 ~~~
 
-Alternate the order across pairs. The benchmark simulates the model and uses real Git and two unittest files in fresh repositories. On POSIX it uses `--portable`. Compare `runs[].tree`, `edit_checks` and `integration_checks` first. Expect `python_cli` to change from five to one and `python_tests` to stay at four. Compare `git_calls`, `python_supervisors` and `wall_seconds` separately. These measurements exclude real model latency.
+For manual comparisons, alternate the order across pairs. Compare `runs[].tree`, `edit_checks` and `integration_checks` first. Expect `python_cli` to change from five to one and `python_tests` to stay at four. Compare `git_calls`, `python_supervisors` and `wall_seconds` separately.
 
 ## Run consecutive independent reviews
 

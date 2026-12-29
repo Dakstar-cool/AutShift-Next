@@ -2,8 +2,9 @@
 """Time a scripted edit from ledger creation through local Git integration.
 
 Run with Python 3.12+ -I -B against trusted scripts and a private local lab.
-Use separate on the baseline and combined on the candidate. Alternate the
-order across pairs. Each sample has an independent checkout and database.
+Use --mode combined --baseline OLD --candidate NEW --pairs 5 for alternating
+pairs, or --mode separate|combined --scripts DIR for single-version runs.
+Each sample has an independent checkout and database.
 Only the model is simulated. Both test files must pass in both worktrees.
 """
 
@@ -17,6 +18,8 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve()
 DEFAULT = HERE.parents[1] / "skills/autshift/scripts"
+SIDES = ("baseline", "candidate")
+PHASES = ("prepare", "edit_and_check", "integration")
 CHECKS = ["tests/test_value.py", "tests/test_double.py"]
 BEFORE = b"N = 0\n"
 AFTER = b"N = 2\n"
@@ -37,9 +40,11 @@ def require(condition, message):
 
 def invoke(scripts, action, argv):
     """Run inside each timed Python invocation. The parent starts the clock."""
+    from time import perf_counter
+
     root = Path.cwd()
     sys.path.insert(0, scripts)
-    stats = dict(git_calls=0, python_supervisors=0, tests=[], turns=0)
+    stats = dict(git_calls=0, python_supervisors=0, tests=[], turns=0, batches=[])
 
     def audit(event, args):
         if event != "subprocess.Popen":
@@ -96,6 +101,17 @@ def invoke(scripts, action, argv):
         process_host.limited_process = count_tests
     if action == "combined":
         import edit_cycle as cycle
+        import test_runner
+
+        run_checks = test_runner.run
+
+        def timed_checks(*args, **kwargs):
+            start = perf_counter()
+            receipt = run_checks(*args, **kwargs)
+            stats["batches"].append(perf_counter() - start)
+            return receipt
+
+        test_runner.run = timed_checks
         result = cycle.run(cycle.cli(argv))
     else:
         sys.argv = [cli.__file__, *argv]
@@ -126,7 +142,7 @@ def commands(root, mode):
     }
 
 
-def sample(root, scripts, mode):
+def sample(root, scripts, mode, *, paired=False):
     import subprocess
     from time import perf_counter
 
@@ -199,10 +215,63 @@ def sample(root, scripts, mode):
             and git("rev-parse", "HEAD") == base and git("branch", "--show-current") == "main"
             and not git("status", "--porcelain"), "unexpected tree or source checkout")
     supervisors = sum(c["python_supervisors"] for c in counters)
-    return dict(wall_seconds=wall, stages_seconds=stages, git_calls=sum(c["git_calls"] for c in counters),
+    row = dict(wall_seconds=wall, stages_seconds=stages, git_calls=sum(c["git_calls"] for c in counters),
                 python_calls=len(calls) + len(tests) + supervisors, python_cli=len(calls),
                 python_tests=len(tests), python_supervisors=supervisors, tree=tree,
                 edit_checks=edit["checks"], integration_checks=integration["checks"])
+    if paired:
+        # Confirm actual checkout contents as well as the committed trees.
+        for item in (edit, integration):
+            target = Path(item["worktree"])
+            require(target.parent == root and (target / "value.py").read_bytes() == AFTER
+                    and all((target / name).read_bytes() == (repo / name).read_bytes() for name in CHECKS),
+                    "unexpected worktree contents")
+        phases = {name + "_seconds": combined["timing_ms"][name] / 1000 for name in PHASES}
+        batches = counters[0]["batches"]
+        require(row["git_calls"] > 0 and min(phases.values()) >= 0 and sum(phases.values()) <= wall + 0.000002
+                and len(batches) == 2 and min(batches) > 0 and sum(batches) < wall, "invalid measurements")
+        row.update(phases, base=base, checks_seconds=sum(batches), outside_checks_seconds=wall - sum(batches))
+    return row
+
+
+def compare(paths, lab, pairs):
+    """Keep process startup in the measurement, fixture setup and verification outside it."""
+    import hashlib
+    import shutil
+    from statistics import median
+    import subprocess
+    import tempfile
+
+    def fingerprint(folder):
+        digest = hashlib.sha256()
+        for path in sorted(folder.glob("*.py")):
+            digest.update(path.name.encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        return digest.hexdigest()
+
+    def identity():
+        return {key: fingerprint(path) for key, path in paths.items()}
+
+    git = shutil.which("git")
+    version = subprocess.check_output([git, "--version"], text=True, timeout=30,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).strip()
+    before = identity()
+    runs = []
+    for i in range(pairs):
+        for side in (SIDES if i % 2 == 0 else SIDES[::-1]):
+            with tempfile.TemporaryDirectory(prefix="as-cycle-", dir=lab) as directory:
+                row = sample(Path(directory).resolve(), paths[side], "combined", paired=True)
+            require(before == identity() and git == shutil.which("git"), "scripts or Git changed")
+            require(not runs or all(row[key] == runs[0][key] for key in
+                                    ("base", "tree", "python_tests", "edit_checks", "integration_checks")),
+                    "inconsistent input, output or test evidence")
+            runs.append(dict(pair=i + 1, side=side, **row))
+    metrics = [k for k, v in row.items() if isinstance(v, (int, float))]
+    summary = {s: {k: median(r[k] for r in runs if r["side"] == s) for k in metrics} for s in SIDES}
+    old, new = summary["baseline"], summary["candidate"]
+    savings = {k: 100 * (1 - new[k] / old[k]) for k in metrics if old[k]}
+    return dict(git_version=version, scripts_sha256=before, pairs=pairs, runs=runs,
+                median=summary, reduction_percent=savings)
 
 
 def main():
@@ -212,25 +281,41 @@ def main():
     import tempfile
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scripts", type=Path, default=DEFAULT)
+    parser.add_argument("--scripts", type=Path)
     parser.add_argument("--mode", choices=("separate", "combined"), required=True)
     parser.add_argument("--lab", type=Path, help="parent of temporary sample directories")
-    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--runs", type=int)
+    for side in SIDES:
+        parser.add_argument("--" + side, type=Path, metavar="SCRIPTS")
+    parser.add_argument("--pairs", type=int, help="alternating combined cycles per version (default 5)")
     options = parser.parse_args()
-    scripts = options.scripts.resolve(strict=True)
+    paired = options.baseline is not None or options.candidate is not None or options.pairs is not None
+    if paired:
+        if (options.mode != "combined" or not options.baseline or not options.candidate
+                or options.scripts is not None or options.runs is not None):
+            parser.error("use --mode combined --baseline OLD --candidate NEW [--pairs N] for paired runs")
+        paths = {side: getattr(options, side).resolve() for side in SIDES}
+        count = options.pairs if options.pairs is not None else 5
+    else:
+        paths = {"single": (options.scripts or DEFAULT).resolve()}
+        count = options.runs if options.runs is not None else 1
     needed = ["dispatcher.py", "shift.py"] + (["edit_cycle.py"] if options.mode == "combined" else [])
-    if options.runs < 1 or not shutil.which("git") or not all((scripts / n).is_file() for n in needed):
+    if count < 1 or not shutil.which("git") or not all((p / n).is_file() for p in paths.values() for n in needed):
         parser.error("expected a positive run count, Git and a trusted scripts directory")
     if options.lab is not None:
         options.lab.mkdir(parents=True, exist_ok=True)
-    runs = []
-    for _ in range(options.runs):
-        with tempfile.TemporaryDirectory(prefix="as-cycle-", dir=options.lab) as directory:
-            runs.append(sample(Path(directory).resolve(), scripts, options.mode))
-    require(len({row["tree"] for row in runs}) == 1, "inconsistent final trees")
-    summary = {k: median(row[k] for row in runs) for k, v in runs[0].items() if isinstance(v, (int, float))}
+    if paired:
+        results = compare(paths, options.lab, count)
+    else:
+        runs = []
+        for _ in range(count):
+            with tempfile.TemporaryDirectory(prefix="as-cycle-", dir=options.lab) as directory:
+                runs.append(sample(Path(directory).resolve(), paths["single"], options.mode))
+        require(len({row["tree"] for row in runs}) == 1, "inconsistent final trees")
+        summary = {k: median(row[k] for row in runs) for k, v in runs[0].items() if isinstance(v, (int, float))}
+        results = dict(runs=runs, median=summary)
     print(json.dumps(dict(mode=options.mode, python=sys.version.split()[0], platform=sys.platform,
-                          checks=CHECKS, runs=runs, median=summary), sort_keys=True, allow_nan=False))
+                          checks=CHECKS, **results), sort_keys=True, allow_nan=False))
 
 
 if __name__ == "__main__":

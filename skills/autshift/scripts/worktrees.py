@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local, detached Git candidates for trusted projects. Never clean up user files."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from io import BytesIO
 import os
@@ -10,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from types import MappingProxyType
 
 import sources
 
@@ -17,6 +20,21 @@ import sources
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _UNSAFE = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff\\:*?"<>|\[\]{}]')
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
+
+
+_MANIFESTS = ContextVar("cycle_manifests", default=None)
+
+
+@contextmanager
+def inspection_scope():
+    """Limit reuse to one synchronous edit cycle, including its joint checks."""
+    manifests = _MANIFESTS.set({})
+    config = sources._CONFIG_CACHE.set({})
+    try:
+        yield
+    finally:
+        sources._CONFIG_CACHE.reset(config)
+        _MANIFESTS.reset(manifests)
 
 
 def _safe(operation):
@@ -161,6 +179,12 @@ def _linked(root, target, revision):
 
 def _manifest(root, tree=None):
     """Compare exact modes, paths and objects, including special index flags."""
+    # Full content IDs only. Always read live indexes, status, HEAD and refs.
+    cache = _MANIFESTS.get() if tree else None
+    if tree is not None:
+        _oid(tree)
+    if cache is not None and (root, tree) in cache:
+        return cache[root, tree]
     output = (_git(root, "ls-tree", "-r", "-z", tree, "--") if tree else
               _git(root, "ls-files", "-v", "--stage", "-z"))
     files = {}
@@ -177,6 +201,8 @@ def _manifest(root, tree=None):
         if mode not in (b"100644", b"100755"):
             raise ValueError("symlinks and gitlinks are unsupported")
         files[name.decode("utf-8")] = (mode, oid)
+    if cache is not None and len(cache) < 3 and len(output) <= 2**20:
+        cache[root, tree] = files = MappingProxyType(files)
     return files
 
 
@@ -223,7 +249,8 @@ def _checkout(root, target, revision):
 
 def _commit(root, target, revision, before, allowed, message):
     tree = _id_at(target, "write-tree")
-    changed = _changes(before, _manifest(target, tree))
+    # The new object must be reachable through the source repository, too.
+    changed = _changes(before, _manifest(root, tree))
     if not changed or not changed <= allowed:
         raise ValueError("empty or out-of-scope change")
     commit = _id_at(target, "commit-tree", tree, "-p", revision, "-m", message)
@@ -282,8 +309,10 @@ def _commit_info(root, commits):
 
 def _direct_children(root, revision, commits):
     expected = [_oid(revision).encode("ascii")]
-    if any(parents != expected for _, parents in _commit_info(root, commits)):
+    info = _commit_info(root, commits)
+    if any(parents != expected for _, parents in info):
         raise ValueError("candidate must have only the expected base parent")
+    return [tree for tree, _ in info]
 
 
 @_safe
@@ -344,17 +373,21 @@ def verify_saved(repo: Path, target: Path, revision: str, commit: str) -> None:
 
 
 @_safe
-def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> str:
+def integrate(repo: Path, target: Path, revision: str, commits: list[str], *, reserved=False) -> str:
     if not isinstance(commits, list) or not commits:
         raise ValueError("expected distinct worker commits")
     ordered = tuple(_oid(c) for c in commits)
     if len(set(ordered)) != len(ordered):
         raise ValueError("expected distinct worker commits")
-    root, target = _source(repo, revision), _plain(target)
+    # The coordinator already verified the live base when reserving this
+    # integration. Only read immutable objects until the pre-checkout barrier.
+    root = _plain(repo) if reserved else _source(repo, revision)
+    target = _plain(target)
+    _oid(revision)
     before, allowed = _manifest(root, revision), set()
-    _direct_children(root, revision, ordered)
-    for commit in ordered:
-        changed = _changes(before, _manifest(root, commit))
+    trees = _direct_children(root, revision, ordered)
+    for tree in trees:
+        changed = _changes(before, _manifest(root, tree))
         allowed.update(validate_paths(sorted(changed)))
     # Revalidate the live checkout immediately before worktree creation. Only
     # the manifest of the exact source object can be reused across Git calls.
@@ -365,7 +398,7 @@ def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> st
         # it out under the integration commit so checks still run in a new tree.
         if target.is_relative_to(root) or os.path.lexists(target):
             raise ValueError("expected a new worktree outside the source checkout")
-        candidate = _id_at(root, "commit-tree", ordered[0] + "^{tree}", "-p", revision, "-m", message)
+        candidate = _id_at(root, "commit-tree", trees[0], "-p", revision, "-m", message)
         _checkout(root, _plain(target), candidate)
         _source(root, revision)
         return candidate
