@@ -17,6 +17,8 @@ import time
 
 _LIMIT = 8 * 1024 * 1024
 _TERMINAL = ("completed", "failed", "interrupted")
+_COUNTERS = ("totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
+             "outputTokens", "reasoningOutputTokens")
 _READ_ONLY = {"type": "readOnly", "networkAccess": False}
 _DENY = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
@@ -125,6 +127,22 @@ def _answer(item):
     return ""
 
 
+def _token_totals(params):
+    """Keep only the cumulative v2 counters. Never sum snapshots or infer a total."""
+    usage = params.get("tokenUsage")
+    total = usage.get("total") if isinstance(usage, dict) else None
+    if not isinstance(total, dict):
+        return None
+    counts = {}
+    for field in _COUNTERS:
+        # Older servers omit this field. The protocol defaults it to zero.
+        value = total.get(field, 0 if field == "cacheWriteInputTokens" else None)
+        if type(value) is not int or not 0 <= value < 2**63:
+            return None
+        counts[field] = value
+    return counts
+
+
 def _acknowledge(callback, action):
     if callback is not None:
         try:
@@ -168,6 +186,9 @@ class Client:
         self._chatgpt = False
         self._dirs = {}
         self._writers = {}
+        self._fresh = set()
+        self._pending_usage = None
+        self._usage = None
         self._notes = deque(maxlen=32)
         threading.Thread(target=_reader, args=(proc.stdout, self._inbox, self._overflow), daemon=True).start()
         end = time.monotonic() + self.timeout
@@ -235,6 +256,16 @@ class Client:
                 self._notes.append((thread, turn.get("id"), turn, ""))
             elif method == "item/completed" and (text := _answer(params.get("item"))):
                 self._notes.append((thread, params.get("turnId"), None, text))
+            elif method == "thread/tokenUsage/updated":
+                pair = thread, params.get("turnId")
+                if self._usage is not None and self._usage[:2] == pair:
+                    self._usage = (*pair, _token_totals(params))
+                elif self._pending_usage is not None and thread == self._pending_usage[0]:
+                    try:
+                        key = _id(pair[1])
+                    except ValueError:
+                        return None
+                    self._pending_usage[1].append((key, _token_totals(params)))
         return None
 
     def _rpc(self, method, params, end=None):
@@ -335,12 +366,20 @@ class Client:
             self._writers[key] = identity
         else:
             self._writers.pop(key, None)
+        if (thread is None and key not in self._dirs and info.get("turns") == []
+                and not info.get("forkedFromId") and not info.get("parentThreadId")):
+            self._fresh.add(key)
+        else:
+            self._fresh.discard(key)
         self._dirs[key] = root
         return key
 
-    def start(self, thread, prompt):
+    def start(self, thread, prompt, *, collect_usage=False):
+        """Optionally measure the first turn of a new thread opened by this client."""
         if _id(thread) not in self._dirs:
             raise ValueError("open the worker thread before starting a turn")
+        if type(collect_usage) is not bool or (collect_usage and thread not in self._fresh):
+            raise ValueError("token collection requires the first turn of a fresh thread")
         root = self._dirs[thread]
         writable = thread in self._writers
         if writable:
@@ -350,18 +389,43 @@ class Client:
                     raise RuntimeError("worker directory changed before launch")
             except OSError:
                 raise RuntimeError("worker directory unavailable before launch") from None
-        result = self._rpc("turn/start", {
+        request = {
             "threadId": thread, "input": _input(prompt), "cwd": str(root),
             "sandboxPolicy": _write_policy(root) if writable else _READ_ONLY,
             "approvalPolicy": "never", "approvalsReviewer": "user",
-        })
+        }
+        # A lost reply can still mean the server started a turn. Consume
+        # freshness before sending and discard any provisional counts on error.
+        self._fresh.discard(thread)
+        self._usage = None
+        if collect_usage:
+            early = deque(maxlen=32)
+            self._pending_usage = thread, early
+        try:
+            result = self._rpc("turn/start", request)
+        finally:
+            self._pending_usage = None
         turn = result.get("turn")
         if not isinstance(turn, dict) or result.get("threadId", thread) != thread:
             raise RuntimeError("invalid Codex turn response")
         key = _id(turn.get("id"))
+        if collect_usage:
+            latest = next((counts for uid, counts in reversed(early) if uid == key), None)
+            self._usage = (thread, key, latest)
         if turn.get("status") in _TERMINAL:
             self._notes.append((thread, key, turn, ""))
         return key
+
+    def usage(self, thread, turn):
+        """Copy the latest reported tokenUsage.total for the latest opted-in start.
+
+        Call after wait or read. This performs no RPC. Missing, invalid and
+        unrelated observations return None. A later start clears the sample.
+        """
+        pair = _id(thread), _id(turn)
+        if self._usage is not None and self._usage[:2] == pair and self._usage[2] is not None:
+            return self._usage[2].copy()
+        return None
 
     def read(self, thread, *, _end=None):
         result = self._rpc("thread/read", {"threadId": _id(thread), "includeTurns": True}, _end)
@@ -372,6 +436,12 @@ class Client:
                 or info["status"].get("type") not in ("notLoaded", "idle", "active", "systemError")
                 or (thread in self._dirs and not _same_dir(self._dirs[thread], info.get("cwd")))):
             raise RuntimeError("Codex history mismatch")
+        if info["turns"]:
+            self._fresh.discard(thread)
+            if self._usage is not None and self._usage[0] == thread and any(
+                    not isinstance(item, dict) or item.get("id") != self._usage[1] for item in info["turns"]):
+                # Another turn makes the cumulative thread total ambiguous.
+                self._usage = None
         return info
 
     def interrupt(self, thread, turn, *, _end=None):

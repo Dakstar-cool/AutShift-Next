@@ -27,11 +27,20 @@ def memory_mib():
         return None
 
 
-def cpu_samples():
+def cpu_samples(interval=0.7, *, affinity=False):
     if psutil is None:
         return None
     try:
-        return [psutil.cpu_percent(interval=0.7) for _ in range(3)]
+        if affinity and hasattr(os, "sched_getaffinity"):
+            cores = os.sched_getaffinity(0)
+            samples = []
+            for _ in range(3):
+                load = psutil.cpu_percent(interval=interval, percpu=True)
+                if not cores or max(cores) >= len(load) or cores != os.sched_getaffinity(0):
+                    return None
+                samples.append(sum(load[i] for i in cores) / len(cores))
+            return samples
+        return [psutil.cpu_percent(interval=interval) for _ in range(3)]
     except (OSError, psutil.Error, NotImplementedError):
         return None
 
@@ -78,6 +87,7 @@ def nvidia_snapshot():
             [str(exe), "--query-gpu=utilization.gpu,memory.free,memory.total",
              "--format=csv,noheader,nounits"],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             text=True, encoding="utf-8", errors="replace",
         )
         readings = []

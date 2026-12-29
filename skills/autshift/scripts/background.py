@@ -51,7 +51,8 @@ def _posix_path(value, *, directory=False, codex=False):
 
 
 def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
-               *, portable=False, cgroup_root=None):
+               *, portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
+               reserve_mib=None):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -60,6 +61,20 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
     if type(jobs) is not int or not 1 <= jobs <= 8 or type(allow_edits) is not bool:
         raise ValueError("invalid slot count or edit permission")
     extra = ["--jobs", str(jobs)] if jobs != 1 else []
+    if type(adaptive) is not bool or type(usage) is not bool:
+        raise ValueError("invalid scheduler flags")
+    if usage:
+        extra.append("--usage")
+    if adaptive:
+        extra.append("--adaptive")
+    if reserve_mib is not None:
+        if not adaptive or type(reserve_mib) is not int or not 256 <= reserve_mib <= 2**30:
+            raise ValueError("invalid host memory reserve")
+        extra.extend(("--reserve-mib", str(reserve_mib)))
+    if check_jobs is not None:
+        if not adaptive or type(check_jobs) is not int or not 1 <= check_jobs <= jobs:
+            raise ValueError("invalid check slot count")
+        extra.extend(("--check-jobs", str(check_jobs)))
     if allow_edits:
         extra.append("--allow-edits")
     script = Path(__file__).resolve().with_name("dispatcher.py")
@@ -87,7 +102,8 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
 
 
 def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
-           portable=False, cgroup_root=None):
+           portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
+           reserve_mib=None):
     """Return the dispatcher process. The caller verifies readiness against the ledger token."""
     if type(portable) is not bool:
         raise ValueError("invalid portable option")
@@ -103,7 +119,8 @@ def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1
     else:
         raise OSError("background dispatch requires Windows, --cgroup-root on Linux or explicit --portable")
     argv = _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token,
-                      jobs, allow_edits, portable=portable, cgroup_root=cgroup_root)
+                      jobs, allow_edits, portable=portable, cgroup_root=cgroup_root,
+                      adaptive=adaptive, check_jobs=check_jobs, usage=usage, reserve_mib=reserve_mib)
     return subprocess.Popen(
         argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

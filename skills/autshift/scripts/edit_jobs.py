@@ -7,6 +7,7 @@ import uuid
 
 import dispatch_queue as queue
 import ledger
+import operations
 import process_host
 import test_runner
 import worktrees
@@ -50,6 +51,14 @@ def submit(store, args, prompt, revision):
         raise ValueError("specify at most 64 exact files")
     claimed = queue.submit(store, args.task, args.plan, args.attempt, revision, prompt,
                            model=args.model)
+    cpu, memory = getattr(args, "check_cpu", None), getattr(args, "check_memory_mib", None)
+    if cpu is not None or memory is not None:
+        needs = store.tasks()[args.task]["resources"]
+        for value, name in ((cpu, "cpu"), (memory, "memory_mib")):
+            if value is not None and not (type(value) is int and needs.get(name, 1) <= value <= 2**30):
+                raise ValueError("check minima must meet plan requirements")
+        store.db.execute("INSERT INTO dispatch_policy(attempt,check_cpu,check_memory) VALUES(?,?,?)",
+                         (args.attempt, cpu, memory))
     # Opaque names avoid user-controlled path components and Windows device names.
     target = args.db.parent / ("as-w-" + uuid.uuid4().hex)
     store.db.execute(
@@ -86,7 +95,8 @@ def check(args, work, result):
         store.db.execute("UPDATE dispatch_jobs SET answer=? WHERE attempt=?",
                          (result.get("text", ""), attempt))
         store.db.execute("UPDATE edits SET stage='checking' WHERE attempt=?", (attempt,))
-        store.log("worker_checks_started", attempt)
+        if not getattr(args, "adaptive", False):
+            store.log("worker_checks_started", attempt)
     try:
         snap = worktrees.snapshot(args.cwd, target, edit["revision"], json.loads(edit["paths"]))
     except (ValueError, OSError):
@@ -95,6 +105,11 @@ def check(args, work, result):
         store.db.execute("UPDATE edits SET snapshot=?,files=? WHERE attempt=?",
                          (snap["commit"], ledger.encode(snap["files"]), attempt))
         store.log("worker_snapshot", attempt, **snap)
+        if getattr(args, "adaptive", False):
+            operations.finish(store, attempt, "completed")
+            store.db.execute("UPDATE edits SET stage='waiting' WHERE attempt=?", (attempt,))
+            store.log("checks_queued", attempt)
+            return {"stage": "waiting"}
     return _test(args.cwd, target, edit["revision"], snap, json.loads(edit["tests"]),
                  args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None))
 
@@ -115,6 +130,26 @@ def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root
     return outcome
 
 
+def run_saved(args, work):
+    """Run one approved batch only after a new capacity decision."""
+    edit = work["edit"]
+    key = work["attempt"]
+    target, revision = Path(edit["worktree"]), edit["revision"]
+    snap = {"commit": edit["snapshot"], "files": json.loads(edit["files"])}
+    try:
+        worktrees.verify_saved(args.cwd, target, revision, snap["commit"])
+        outcome = _test(args.cwd, target, revision, snap, json.loads(edit["tests"]),
+                        args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None))
+    except (ValueError, OSError):
+        outcome = {"stage": "failed", "error": "checkout_changed",
+                   "snapshot": snap["commit"], "files": snap["files"]}
+    with ledger.session(args.db) as store:
+        item = queue.job(store, key)
+        queue.finish(store, key, item["thread"], item["turn"], "completed", item["answer"])
+        operations.finish(store, key, outcome["stage"], outcome.get("checks"))
+        record(store, key, outcome)
+
+
 def retry(args):
     """Caller confirms all former writers stopped and holds the service lock."""
     with ledger.session(args.db, readonly=True) as store:
@@ -128,16 +163,23 @@ def retry(args):
     if worktrees.base(target) != edit["snapshot"] or worktrees.base(repo) != edit["revision"]:
         raise ledger.Conflict("checkouts changed after the interruption")
     root = getattr(args, "cgroup_root", None)
-    if item["limits"].get("limit_mode") == "linux_cgroup_v2" and root is None:
+    # The chat's OS receipt and the later check reservation can have different caps.
+    history = item.get("schedule", {}).get("operations", [])
+    limits = next((op for op in reversed(history) if op["kind"] in ("test", "build-test")), item["limits"])
+    if limits.get("limit_mode") == "linux_cgroup_v2" and root is None:
         raise ledger.Conflict("this snapshot requires a verified Linux cgroup")
-    process_host.preflight(root, item["limits"]["cpu_percent"], item["limits"]["memory_mib"])
+    if history:
+        limits = operations.retry_budget(args, repo, item, limits)
+    process_host.preflight(root, limits["cpu_percent"], limits["memory_mib"])
     snap = {"commit": edit["snapshot"], "files": edit["files"]}
     outcome = _test(repo, target, edit["revision"], snap, edit["tests"],
-                    item["limits"]["cpu_percent"], item["limits"]["memory_mib"], args.timeout, root)
+                    limits["cpu_percent"], limits["memory_mib"], args.timeout, root)
     with ledger.session(args.db) as store:
         queue.finish(store, args.attempt, item["thread"], item["turn"], "completed", item["answer"])
         store.db.execute("UPDATE dispatcher SET pid=NULL,shutdown=1,error=NULL")
-        store.log("worker_checks_retried", args.attempt)
+        operations.finish(store, args.attempt, "interrupted")
+        store.log("worker_checks_retried", args.attempt, cpu_percent=limits["cpu_percent"],
+                  memory_mib=limits["memory_mib"])
         record(store, args.attempt, outcome)
     return outcome
 

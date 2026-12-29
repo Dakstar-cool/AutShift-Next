@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import ledger
+import operations
 import verify
 
 
@@ -59,6 +60,7 @@ def setup(store, cwd):
         db.execute(f"PRAGMA user_version={ledger.DISPATCH_SCHEMA}")
     if Path(service(store)["cwd"]) != cwd:
         raise ledger.Conflict("ledger bound to a different working directory")
+    operations.setup(store)
 
 
 def service(store):
@@ -126,12 +128,15 @@ def pending_integrations(store):
         "SELECT branch,stage FROM integrations WHERE stage NOT IN ('failed','integrated')")]
 
 
-def reserve(store, token):
+def reserve(store, token, *, adaptive=False):
     if pending_integrations(store):
         raise ledger.Conflict("recover the interrupted integration before restarting")
-    if store.db.execute(
-        "SELECT 1 FROM dispatch_jobs WHERE state IN ('starting','running','uncertain')"
-    ).fetchone():
+    unresolved = "SELECT 1 FROM dispatch_jobs j WHERE j.state IN ('starting','running','uncertain')"
+    if adaptive:
+        unresolved += """ AND NOT (j.state='running' AND EXISTS (
+            SELECT 1 FROM edits e WHERE e.attempt=j.attempt AND e.stage='waiting'
+            AND e.snapshot IS NOT NULL AND j.answer IS NOT NULL))"""
+    if store.db.execute(unresolved).fetchone():
         raise ledger.Conflict("recover the unresolved attempt before restarting")
     store.db.execute("UPDATE dispatcher SET token=?,pid=NULL,shutdown=0,error=NULL", (token,))
 
@@ -144,7 +149,7 @@ def begin(store, token):
     store.log("dispatcher_start", pid=os.getpid())
 
 
-def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
+def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *, adaptive=None, readings=None):
     info = service(store)
     if info["token"] != token or info["shutdown"]:
         return "shutdown"
@@ -153,10 +158,38 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
     ).fetchall()
     if any(item["state"] == "uncertain" for item in active):
         return "shutdown"
-    if len(active) >= jobs:
-        return None
-    row = store.db.execute(
-        "SELECT * FROM dispatch_jobs WHERE state='queued' ORDER BY seq LIMIT 1").fetchone()
+    if adaptive is not None:
+        decision = operations.next_operation(store, adaptive, readings)
+        if not decision:
+            return None
+        row = job(store, decision["attempt"])
+        cpu_percent, memory_mib = decision["cpu_percent"], decision["memory_mib"]
+        if decision["kind"] in ("build-test", "test"):
+            edit = store.edit(row["attempt"])
+            if (row["state"] != "running" or edit["stage"] != "waiting"
+                    or not edit["snapshot"] or row["answer"] is None or not allow_edits):
+                raise ledger.Conflict("expected an approved saved snapshot")
+            store.check_dependencies(row["task"], row["candidate"])
+            limits = json.loads(row["limits"])
+            if limits.get("limit_mode") == "linux_cgroup_v2" and not getattr(adaptive, "cgroup_root", None):
+                raise ledger.Conflict("this snapshot requires a verified Linux cgroup")
+            store.db.execute("UPDATE edits SET stage='checking' WHERE attempt=?", (row["attempt"],))
+            store.log("worker_checks_started", row["attempt"])
+            return {"attempt": row["attempt"], "edit": dict(edit), "checks_only": True,
+                    "cpu_percent": cpu_percent, "memory_mib": memory_mib}
+    else:
+        if len(active) >= jobs:
+            return None
+        row = store.db.execute(
+            """SELECT j.* FROM dispatch_jobs j LEFT JOIN dispatch_policy p ON p.attempt=j.attempt
+               WHERE j.state='queued' AND coalesce(p.paused,0)=0 ORDER BY seq LIMIT 1""").fetchone()
+        if row and store.db.execute(
+            """SELECT 1 FROM dispatch_policy WHERE attempt=? AND
+               (check_cpu IS NOT NULL OR check_memory IS NOT NULL OR priority IS NOT NULL)""",
+            (row["attempt"],)).fetchone():
+            raise ledger.Conflict("use --adaptive for operation requirements and priority overrides")
+        if row:
+            store.db.execute("UPDATE dispatch_policy SET decision=NULL WHERE attempt=?", (row["attempt"],))
     if not row:
         return None
     attempt = row["attempt"]
@@ -166,7 +199,7 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
     task = current["task"]
     store.check_dependencies(task, row["candidate"])
     need = store.tasks()[task]["resources"]
-    if "disk_mib" in need or "vram_mib" in need:
+    if adaptive is None and ("disk_mib" in need or "vram_mib" in need):
         raise ledger.Conflict("disk or GPU requirements require manual dispatch")
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     if (need.get("memory_mib", 0) > memory_mib
@@ -181,6 +214,7 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
     store.db.execute("UPDATE dispatch_jobs SET state='starting' WHERE attempt=?", (attempt,))
     store.log("dispatch", attempt, cpu_percent=cpu_percent, memory_mib=memory_mib)
     return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
+            "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "edit": dict(edit) if edit else None,
             "thread": parent["thread"] if parent else None,
             "turn": parent["turn"] if parent else None}
@@ -226,6 +260,7 @@ def finish(store, attempt, thread, turn, outcome, text, error=None):
 
 
 def uncertain(store, attempt, error):
+    operations.finish(store, attempt, "uncertain")
     store.db.execute(
         """UPDATE dispatch_jobs SET state='uncertain',error=? WHERE attempt=?
            AND state IN ('starting','running')""", (error, attempt))
@@ -234,6 +269,7 @@ def uncertain(store, attempt, error):
 
 
 def cancel(store, attempt):
+    operations.finish(store, attempt, "cancelled")
     if store.edit(attempt):
         store.db.execute("UPDATE edits SET stage='cancelled' WHERE attempt=?", (attempt,))
     store.db.execute(
@@ -246,7 +282,10 @@ def cancel(store, attempt):
 def request(store, attempt, instruction=None):
     row = job(store, attempt)
     edit = store.edit(attempt)
-    if edit and edit["stage"] == "checking":
+    if edit and edit["stage"] == "waiting" and instruction is None and row["state"] == "running":
+        cancel(store, attempt)
+        return {"state": "cancelled"}
+    if edit and edit["stage"] in ("checking", "waiting"):
         raise ledger.Conflict("the turn has ended; local checks are in progress")
     if row["state"] == "queued" and instruction is None:
         cancel(store, attempt)
@@ -308,6 +347,8 @@ def show(store, attempt=None):
             for name in ("paths", "tests", "files", "checks"):
                 if edit[name] is not None:
                     data["edit"][name] = json.loads(edit[name])
+        if operations.available(store):
+            data["schedule"] = operations.describe(store, attempt)
         return data
     rows = store.db.execute(
         """SELECT j.attempt,a.task,j.state,j.error,j.thread,a.turn,j.delivery
@@ -318,5 +359,13 @@ def show(store, attempt=None):
         stages = dict(store.db.execute("SELECT attempt,stage FROM edits"))
         for item in jobs:
             item["edit_stage"] = stages.get(item["attempt"])
+    if operations.available(store):
+        policies = {r["attempt"]: r for r in store.db.execute(
+            "SELECT p.* FROM dispatch_policy p JOIN attempts a ON a.id=p.attempt WHERE a.plan=?",
+            (store.version,))}
+        for item in jobs:
+            if policy := policies.get(item["attempt"]):
+                item.update(paused=bool(policy["paused"]), priority=policy["priority"],
+                            decision=json.loads(policy["decision"]) if policy["decision"] else None)
     return {"pid": info["pid"], "draining": bool(info["shutdown"]), "error": info["error"],
             "jobs": jobs, "pending_integrations": pending_integrations(store)}

@@ -30,6 +30,17 @@ def message(text, phase="final_answer"):
     return {"type": "agentMessage", "text": text, "phase": phase}
 
 
+COUNTS = dict(totalTokens=200, inputTokens=100, cachedInputTokens=25, cacheWriteInputTokens=5,
+              outputTokens=50, reasoningOutputTokens=9)
+
+
+def usage_notice(total=COUNTS, *, thread="t", turn="u"):
+    return {"method": "thread/tokenUsage/updated", "params": {
+        "threadId": thread, "turnId": turn,
+        "tokenUsage": {"total": total, "last": {"totalTokens": 23}, "modelContextWindow": 4096},
+    }}
+
+
 def workspace(roots):
     return {"type": "workspaceWrite", "writableRoots": roots, "networkAccess": False,
             "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
@@ -273,6 +284,111 @@ class ClientTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.client.wait("t", "u", 1, None), {"status": "completed", "text": "answer"})
         self.assertTrue(self.server.calls("thread/read")[0]["includeTurns"])
+
+    def test_usage_is_optional_and_absent_by_default(self):
+        self.start()
+        self.server.emit(usage_notice())
+        self.server.emit(notice())
+        self.assertEqual(self.client.wait("t", "u", 1), {"status": "completed", "text": ""})
+        self.assertIsNone(self.client.usage("t", "u"))
+        with self.assertRaises(ValueError):
+            self.client.start("t", "again", collect_usage=True)
+        self.assertEqual(len(self.server.calls("turn/start")), 1)
+
+    def test_early_usage_bound_to_confirmed_ids_and_only_numeric_totals(self):
+        self.server.settings["sandbox"] = workspace([])
+        self.server.before["turn/start"] = [
+            usage_notice(dict(COUNTS, account="private", text="private")),
+            usage_notice(turn=["private"]), usage_notice(turn="other"), usage_notice(thread="other")]
+        thread = self.client.open(Path.cwd(), writable=True)
+        turn = self.client.start(thread, "private", collect_usage=True)
+        self.assertNotIn("collect_usage", self.server.calls("turn/start")[0])
+        self.assertIsNone(self.client.usage("other", turn))
+        self.assertIsNone(self.client.usage(thread, "other"))
+        self.assertEqual(self.client.usage(thread, turn), COUNTS)
+        self.client.usage(thread, turn).clear()
+        self.assertEqual(self.client.usage(thread, turn), COUNTS)
+        self.server.emit(usage_notice(dict(COUNTS, totalTokens=333)))
+        self.server.emit(usage_notice(dict(COUNTS, totalTokens=333)))
+        self.server.emit(notice())
+        self.server.before["thread/read"] = [usage_notice(turn="other"), usage_notice(thread="other")]
+        self.assertEqual(self.client.wait(thread, turn, 1), {"status": "completed", "text": ""})
+        self.assertEqual(self.client.usage(thread, turn), dict(COUNTS, totalTokens=333))
+        self.assertNotIn("private", repr(self.client._usage))
+
+    def test_account_updates_requests_and_unrelated_token_events_are_ignored(self):
+        thread = self.client.open(Path.cwd())
+        self.server.before["turn/start"] = [usage_notice(turn="other"), usage_notice(thread="other")]
+        self.client.start(thread, "review", collect_usage=True)
+        self.server.emit(usage_notice(thread="other"))
+        self.server.emit(usage_notice(turn="other"))
+        self.server.emit(dict(usage_notice(), method="account/rateLimits/updated"))
+        self.server.emit(dict(usage_notice(), id="request"))
+        self.server.emit(notice())
+        self.client.wait("t", "u", 1)
+        self.assertIsNone(self.client.usage("t", "u"))
+        self.assertTrue(any(r.get("id") == "request" and "error" in r for r in self.server.sent))
+
+    def test_late_usage_replaces_snapshot_during_history_read_and_new_start_clears_it(self):
+        thread = self.client.open(Path.cwd())
+        self.client.start(thread, "review", collect_usage=True)
+        self.server.emit(notice())
+        self.client.wait("t", "u", 1)
+        self.assertIsNone(self.client.usage("t", "u"))
+        legacy = COUNTS.copy()
+        del legacy["cacheWriteInputTokens"]
+        self.server.emit(usage_notice(legacy))
+        self.client.read("t")
+        self.assertEqual(self.client.usage("t", "u"), dict(COUNTS, cacheWriteInputTokens=0))
+        self.server.replies["turn/start"]["turn"]["id"] = "next"
+        self.client.start(thread, "another turn")
+        self.assertIsNone(self.client.usage("t", "u"))
+        self.assertIsNone(self.client.usage("t", "next"))
+
+    def test_usage_rejects_bad_counters_without_affecting_turn(self):
+        self.client.open(Path.cwd())
+        self.client.start("t", "review", collect_usage=True)
+        for invalid in [None, [], {}, {"totalTokens": 0}, *(
+                dict(COUNTS, inputTokens=value) for value in (True, -1, 0.1, "private", None, 2**63))]:
+            with self.subTest(invalid=invalid):
+                self.server.emit(usage_notice())
+                self.server.emit(usage_notice(invalid))
+                self.client.read("t")
+                self.assertIsNone(self.client.usage("t", "u"))
+        self.server.emit(notice("failed"))
+        self.assertEqual(self.client.wait("t", "u", 1)["status"], "failed")
+
+    def test_collection_requires_a_fresh_nonforked_thread_and_explicit_bool(self):
+        self.client.open(Path.cwd())
+        for option in (1, 0, "yes", None):
+            with self.assertRaises(ValueError):
+                self.client.start("t", "private", collect_usage=option)
+        for key, info in (("t", {}), ("resume", {}), ("fork", {"forkedFromId": "parent"}),
+                          ("child", {"parentThreadId": "parent"}), ("used", {"turns": [{"id": "old"}]})):
+            self.server.settings["thread"] = dict(self.server.thread, id=key, **info)
+            self.client.open(Path.cwd(), key if key == "resume" else None)
+            with self.subTest(thread=key), self.assertRaises(ValueError):
+                self.client.start(key, "private", collect_usage=True)
+        self.assertFalse(self.server.calls("turn/start"))
+
+    def test_usage_is_unavailable_for_ambiguous_starts_or_multiturn_history(self):
+        self.client.open(Path.cwd())
+        self.server.before["turn/start"] = [usage_notice()]
+        self.server.fail.add("turn/start")
+        with self.assertRaises(RuntimeError):
+            self.client.start("t", "private", collect_usage=True)
+        self.assertIsNone(self.client.usage("t", "u"))
+        with self.assertRaises(ValueError):
+            self.client.start("t", "retry", collect_usage=True)
+        self.server.fail.clear()
+        self.server.thread["id"] = "fresh"
+        self.client.open(Path.cwd())
+        self.server.before["turn/start"] = [usage_notice(thread="fresh")]
+        self.client.start("fresh", "review", collect_usage=True)
+        self.assertEqual(self.client.usage("fresh", "u"), COUNTS)
+        self.server.thread["turns"] = [{"id": "old"}, {"id": "u"}]
+        self.client.read("fresh")
+        self.assertIsNone(self.client.usage("fresh", "u"))
 
     def test_terminal_failure_and_unavailable_history(self):
         self.start()

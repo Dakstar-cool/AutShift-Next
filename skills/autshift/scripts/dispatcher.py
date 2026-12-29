@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_queue as queue
 import edit_jobs
 import ledger
+import operations
 import test_runner
 import worktrees
 
@@ -72,6 +73,8 @@ def cli():
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
     edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
     checks(edit)
+    edit.add_argument("--check-cpu", type=int, help="adaptive minimum logical CPUs during checks")
+    edit.add_argument("--check-memory-mib", type=int, help="adaptive minimum MiB during checks")
     integrate = command("integrate", "Retest selected edits together and create a local branch")
     integrate.add_argument("--attempt", action="append", required=True)
     checks(integrate, required=False)
@@ -85,6 +88,10 @@ def cli():
                             help="absolute path to installed codex.exe, codex or codex.js")
         limits(worker)
         worker.add_argument("--jobs", type=int, default=1, help="1..8 concurrent slots")
+        worker.add_argument("--adaptive", action="store_true", help="schedule operations using live capacity")
+        worker.add_argument("--reserve-mib", type=int, help="host memory margin in adaptive mode (default 1024)")
+        worker.add_argument("--check-jobs", type=int, help="concurrent check batches in adaptive mode (default 1)")
+        worker.add_argument("--usage", action="store_true", help="record first-turn token counts if available")
         worker.add_argument("--allow-edits", action="store_true",
                             help="enable isolated edits and run approved tests as this user")
         worker.add_argument("--idle", type=int, default=60, help="exit after N idle seconds")
@@ -94,6 +101,10 @@ def cli():
     command("result", "Read one stored outcome and answer", attempt=True)
     command("interrupt", "Cancel a queued job or request turn/interrupt", attempt=True)
     command("steer", "Send additional instructions to a running turn", attempt=True, prompt=True)
+    command("pause", "Hold the next queued operation at a safe boundary", attempt=True)
+    command("resume", "Release a paused operation", attempt=True)
+    priority = command("priority", "Set an adaptive priority override", attempt=True)
+    priority.add_argument("--level", required=True, type=int, choices=range(5))
     command("shutdown", "Drain the current turn and leave pending jobs queued")
     recover = command("recover", "Release an unresolved job after confirming it stopped", attempt=True)
     recover.add_argument("--stopped", action="store_true", required=True)
@@ -163,6 +174,18 @@ def check_limits(args):
 def check_worker(args):
     import background
     check_limits(args)
+    if getattr(args, "adaptive", False):
+        if getattr(args, "check_jobs", None) is None:
+            args.check_jobs = 1
+        if not 1 <= args.check_jobs <= args.jobs:
+            raise ValueError("--check-jobs must be within 1..jobs")
+        margin = getattr(args, "reserve_mib", None)
+        if margin is not None and not 256 <= margin <= 2**30:
+            raise ValueError("--reserve-mib requires at least 256 MiB")
+        if operations.resources.psutil is None:
+            raise ValueError("--adaptive requires psutil in the dispatcher Python environment")
+    elif getattr(args, "check_jobs", None) is not None or getattr(args, "reserve_mib", None) is not None:
+        raise ValueError("--check-jobs and --reserve-mib require --adaptive")
     if os.name == "nt":
         args.codex = Path(background._path(str(args.codex), name="codex.exe"))
     else:
@@ -210,6 +233,9 @@ def execute(args, work):
     attempt = work["attempt"]
     stage = "bootstrap"
     try:
+        if work.get("checks_only"):
+            stage = "checks"
+            return edit_jobs.run_saved(args, work)
         launch_args = copy(args)
         prompt = work["prompt"]
         if work.get("edit"):
@@ -232,13 +258,21 @@ def execute(args, work):
                 if not queue.opened(store, attempt, thread, proc.limits, model):
                     return
             stage = "start"
-            turn = client.start(thread, prompt)
+            measure = getattr(args, "usage", False) and not work["thread"]
+            turn = client.start(thread, prompt, **({"collect_usage": True} if measure else {}))
             with ledger.session(args.db) as store:
                 queue.bind(store, attempt, thread, turn)
             stage = "wait"
             result = client.wait(thread, turn, args.timeout,
                                  lambda: queue.consume(args.db, attempt),
                                  lambda action: queue.acknowledge(args.db, attempt, action))
+            if measure:
+                usage = client.usage(thread, turn)
+                if usage is not None:
+                    with ledger.session(args.db) as store:
+                        store.db.execute("""INSERT INTO dispatch_policy(attempt,usage) VALUES(?,?)
+                                            ON CONFLICT(attempt) DO UPDATE SET usage=excluded.usage""",
+                                         (attempt, ledger.encode(usage)))
             stage = "close"
             proc.stdin.close()
             try:
@@ -247,7 +281,10 @@ def execute(args, work):
                 pass  # The process host cleans up its job or group on scope exit.
         stage = "checks"
         outcome = edit_jobs.check(args, work, result) if work.get("edit") else None
+        if outcome and outcome["stage"] == "waiting":
+            return
         with ledger.session(args.db) as store:
+            operations.finish(store, attempt, outcome["stage"] if outcome else result["status"])
             queue.finish(store, attempt, thread, turn, result["status"], result["text"],
                          result.get("error"))
             if outcome:
@@ -267,23 +304,46 @@ def dispatch_loop(args, token):
     per_job = copy(args)
     per_job.cpu_percent //= slots
     per_job.memory_mib //= slots
+    adaptive = getattr(args, "adaptive", False)
     pending = set()
+    readings = None
+    refresh_at = 0
     draining = False
     deadline = time.monotonic() + args.idle
     with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="autshift") as pool:
         while True:
             while not draining and len(pending) < slots:
+                if adaptive and time.monotonic() >= refresh_at:
+                    with ledger.session(args.db, readonly=True) as store:
+                        if queue.service(store)["shutdown"]:
+                            draining = True
+                            break
+                        ready = store.db.execute("""
+                            SELECT 1 FROM dispatch_jobs j LEFT JOIN edits e ON e.attempt=j.attempt
+                            WHERE j.state='queued' OR e.stage='waiting' LIMIT 1""").fetchone()
+                        gpu = any("vram_mib" in t["resources"] for t in store.plan["tasks"])
+                    if not ready:
+                        break
+                    readings = operations.snapshot(args, gpu)
+                    refresh_at = time.monotonic() + 1
                 with ledger.session(args.db) as store:
                     work = queue.take(store, token, per_job.cpu_percent, per_job.memory_mib,
-                                      slots, getattr(args, "allow_edits", False))
+                                      slots, getattr(args, "allow_edits", False),
+                                      adaptive=args if adaptive else None, readings=readings)
                 if work == "shutdown":
                     draining = True
                     break
                 if work is None:
                     break
-                pending.add(pool.submit(execute, per_job, work))
+                assigned = copy(per_job)
+                if adaptive:
+                    assigned.cpu_percent = work["cpu_percent"]
+                    assigned.memory_mib = work["memory_mib"]
+                pending.add(pool.submit(execute, assigned, work))
             if pending:
                 done, pending = wait(pending, timeout=0.35, return_when=FIRST_COMPLETED)
+                if done:
+                    refresh_at = 0
                 for future in done:
                     future.result()
                 deadline = time.monotonic() + args.idle
@@ -295,7 +355,7 @@ def dispatch_loop(args, token):
 
 def prepare_queue(store, args):
     queue.setup(store, args.cwd)
-    if getattr(args, "jobs", 1) > 1 or getattr(args, "allow_edits", False):
+    if getattr(args, "jobs", 1) > 1 or getattr(args, "allow_edits", False) or getattr(args, "adaptive", False):
         edit_jobs.enable(store)
 
 
@@ -305,7 +365,7 @@ def serve(args):
         with ledger.session(args.db) as store:
             prepare_queue(store, args)
             if not args.token:
-                queue.reserve(store, token)
+                queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
             queue.begin(store, token)
         try:
             dispatch_loop(args, token)
@@ -325,11 +385,13 @@ def launch(args):
     token = uuid.uuid4().hex
     with queue.exclusive(args.db), ledger.session(args.db) as store:
         prepare_queue(store, args)
-        queue.reserve(store, token)
+        queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
                              args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
                              args.jobs, args.allow_edits, portable=getattr(args, "portable", False),
-                             **quota_options(args))
+                             **quota_options(args),
+                             **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib")
+                                if getattr(args, k, None)})
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         with ledger.session(args.db, readonly=True) as store:
@@ -384,7 +446,8 @@ def run(args):
             status["active"] = True
         status["recovery_needed"] = bool(not status["active"] and status["pending_integrations"]) or any(
             row["state"] == "uncertain" or
-            (not status["active"] and row["state"] in ("starting", "running"))
+            (not status["active"] and row["state"] in ("starting", "running")
+             and row.get("edit_stage") != "waiting")
             for row in status["jobs"])
         return status
     if hasattr(args, "prompt_file"):
@@ -401,6 +464,8 @@ def run(args):
                                 prompt, args.resume_from, args.model)
         if action == "result":
             return queue.show(store, args.attempt)
+        if action in ("pause", "resume", "priority"):
+            return operations.control(store, queue.job(store, args.attempt), action, getattr(args, "level", None))
         if action in ("interrupt", "steer"):
             return queue.request(store, args.attempt, prompt if action == "steer" else None)
         if action == "shutdown":

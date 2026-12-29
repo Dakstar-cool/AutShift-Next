@@ -2,6 +2,8 @@
 
 This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For multiple slots, code changes and joint testing, see [parallel edits and integration](parallel.md).
 
+[Adaptive dispatch](adaptive.md) adds live capacity checks, priority overrides, pause and resume. It requires `psutil` and upgrades even a single-slot ledger to schema 3. Default FIFO dispatch works without `psutil`.
+
 ## Before the first job
 
 - Use Python 3.12+ with SQLite and a trusted Codex CLI with App Server support. The PowerShell example uses Windows 10+ and native `codex.exe`. On Linux and macOS, provide the absolute path to the installed executable `codex` or `codex.js` outside the checkout.
@@ -9,7 +11,7 @@ This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for ap
 - Choose [resource limits](limits.md) before starting the queue. Windows uses Job Objects. Linux accepts `--cgroup-root PATH` for hard quotas. On Linux and native macOS, `--portable` explicitly allows execution without hard CPU and memory limits.
 - Use one private local directory for the ledger, lock file and prompts. Keep it outside an isolated, trusted checkout. Protect both directories, the Codex profile and the skill installation from other writers. Do not copy a running database, rename its lock file or use a network, synchronized or shared path. Use the same checkout path for the life of the queue.
 - Review the instructions and configuration in the profile and checkout. Codex may send context to its provider and keep thread history. Read-only mode still allows reading local data and running permitted commands. Keep sensitive files out of reach. Never queue secrets. An answer is untrusted text.
-- The first `submit`, `start` or `serve` opts this ledger into SQLite schema 2. Make a backup of an idle ledger before upgrading. Existing plans, attempts and events stay intact. Old clients reject the new schema. The plan and evidence formats stay at v1.
+- In this default mode the first `submit`, `start` or `serve` opts this ledger into SQLite schema 2. Make a backup of an idle ledger before upgrading. Existing plans, attempts and events stay intact. Old clients reject the new schema. The plan and evidence formats stay at v1.
 
 ## First review in PowerShell
 
@@ -91,6 +93,6 @@ On Linux with `--cgroup-root`, a short-lived Python process tests actual placeme
 
 With `--portable`, the supervisor cleans up the original process group. A descendant that changes groups can survive. Linux attempts to restrict CPU affinity. Neither platform enforces hard CPU time or memory limits in this mode. Check the command's `limit_mode` and `hard_limits` and the attempt's `limits` before relying on a particular policy.
 
-No mode reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured budgets. Tasks with disk or GPU requirements need manual dispatch.
+Before submitting, use the [resource guide](resources.md) to check actual headroom. FIFO compares declared CPU and memory needs to the configured budgets. For disk or GPU requirements use [adaptive scheduling](adaptive.md) or dispatch manually. Neither mode guarantees available capacity.
 
 See Microsoft's [process creation attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [CPU rate control](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_cpu_rate_control_information) and [job memory limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information).

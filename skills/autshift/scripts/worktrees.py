@@ -246,6 +246,16 @@ def _direct_child(root, revision, commit):
 
 
 @_safe
+def verify_saved(repo: Path, target: Path, revision: str, commit: str) -> None:
+    """Revalidate an idle snapshot before the first approved check can use it."""
+    root, target = _source(repo, revision), _plain(target)
+    _direct_child(root, revision, commit)
+    _linked(root, target, commit)
+    if base(target) != commit or set(_files(target)) != _manifest(target, commit).keys():
+        raise ValueError("saved worktree changed while checks were queued")
+
+
+@_safe
 def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> str:
     if not isinstance(commits, list) or not commits or len({_oid(c) for c in commits}) != len(commits):
         raise ValueError("expected distinct worker commits")
