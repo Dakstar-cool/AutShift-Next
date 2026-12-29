@@ -57,6 +57,9 @@ sys.stderr.write("discard this")
 sys.stdout.buffer.write(sys.stdin.buffer.read())
 """
         argv = worker(code, "space in arg", "non-ascii Ω")
+        # A Windows venv launcher can put Python in a nested job. The NULL
+        # handle above queries only the immediate job, so start Python directly.
+        argv[0] = sys._base_executable
         payload = b"\x00\xff\r\n\x1a"
         with winjob.limited_process(argv, Path.cwd(), 23, 128) as proc:
             self.assertEqual(proc.limits, dict(cpu_percent=23, memory_mib=128,
@@ -71,6 +74,24 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())
             self.assertEqual(proc.stdout.read(), payload)
         self.assertEqual(proc.poll(), 0)
         self.assertTrue(proc.stdout.closed)
+
+    def test_interpreter_behind_launcher_remains_in_the_verified_job(self):
+        code = "import os,sys; print(os.getpid(), flush=True); sys.stdin.buffer.read()"
+        with patch.object(winjob, "_verify", wraps=winjob._verify) as verify, \
+                winjob.limited_process(worker(code), Path.cwd(), 23, 192) as proc:
+            api, job = verify.call_args.args[:2]
+            pid = int(proc.stdout.readline())
+            api.OpenProcess.restype = wintypes.HANDLE
+            handle = api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            self.assertTrue(handle)
+            try:
+                member = wintypes.BOOL()
+                api.IsProcessInJob(handle, job, ctypes.byref(member))
+                self.assertTrue(member.value)
+            finally:
+                api.CloseHandle(handle)
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=10), 0)
 
     def test_aggregate_commit_limit_denies_child_until_parent_releases_memory(self):
         child = ALLOCATE + "print('allowed' if ptr else 'denied')"

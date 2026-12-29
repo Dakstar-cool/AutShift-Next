@@ -60,6 +60,23 @@ class WorktreeTests(unittest.TestCase):
         self.git("commit", "-qm", "base")
         self.rev = self.git("rev-parse", "HEAD")
 
+    @unittest.skipUnless(os.name == "nt", "Windows short path aliases")
+    def test_short_temp_path_and_long_git_back_pointer(self):
+        import ctypes
+
+        parent = self.top / "temporary folder with long name"
+        parent.mkdir()
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buffer, len(buffer))
+        self.assertTrue(0 < size < len(buffer))
+        short = Path(buffer.value)
+        if short == parent.resolve():
+            self.skipTest("8.3 aliases disabled on this volume")
+        checkout = short / "worker"
+        wt.create(self.repo, checkout, self.rev)
+        self.assertEqual(wt.base(parent / "worker"), self.rev)
+        self.assertEqual(wt._plain(checkout), (parent / "worker").resolve())
+
     def save(self, target, name, body):
         wt.create(self.repo, target, self.rev)
         path = target / name

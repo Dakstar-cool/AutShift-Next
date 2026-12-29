@@ -94,7 +94,9 @@ def _plain(path):
     for entry in (*reversed(path.parents), path):
         if entry.is_symlink() or entry.is_junction():
             raise ValueError("linked filesystem paths are unsupported")
-    return path
+    # Git writes long paths into the worktree metadata even if TEMP uses
+    # Windows 8.3 aliases. Expand them only after checking every component.
+    return path.resolve(strict=False) if os.name == "nt" else path
 
 
 @_safe
@@ -133,15 +135,16 @@ def _linked(root, target, revision):
         raise ValueError("invalid worktree metadata")
     admin = _plain(target / link[8:])
     common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n")
-    if admin.parent != Path(common.decode("utf-8")) / "worktrees":
+    common_dir = _plain(common.decode("utf-8"))
+    if admin.parent != common_dir / "worktrees":
         raise ValueError("worktree belongs to another repository")
     back = _plain(admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
     if _plain(admin / back) != pointer:
         raise ValueError("worktree back-pointer mismatch")
     actual = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir",
                   "--show-toplevel", "HEAD^{commit}").decode("utf-8").splitlines()
-    if (len(actual) != 3 or Path(actual[0]) != Path(common.decode("utf-8"))
-            or Path(actual[1]) != target or actual[2] != revision
+    if (len(actual) != 3 or _plain(actual[0]) != common_dir
+            or _plain(actual[1]) != target or actual[2] != revision
             or _git(target, "symbolic-ref", "--quiet", "HEAD", missing=True) is not None):
         raise ValueError("expected the original detached worktree and revision")
 

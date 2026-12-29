@@ -35,6 +35,9 @@ sys.stderr.write("discard this")
 print(json.dumps([os.getpid(), data.hex(), sys.argv[1], os.getcwd()]))
 """
         argv = command(code, "single argument ; * $HOME")
+        if os.name == "nt":
+            # A venv launcher has a different PID from the interpreter it spawns.
+            argv[0] = sys._base_executable
         with host.limited_process(argv, self.cwd, 32, 192) as proc:
             self.assertIsNone(proc.poll())
             proc.stdin.write(b"\x00\xff\x1a")
