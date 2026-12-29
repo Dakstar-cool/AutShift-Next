@@ -4,7 +4,7 @@ Use the [local CLI](../scripts/shift.py) when the project needs durable assignme
 
 ## Trust and installation
 
-The optional [Windows dispatcher](dispatcher.md) adds a queue to this ledger. Its first use upgrades the database to schema 2. Back up an idle database first and use matching versions of all scripts. For managed attempts use the dispatcher for submission, interruption and recovery. Use this CLI for planning, status, evidence checks and reconciliation of confirmed failures.
+The optional [Windows dispatcher](dispatcher.md) adds a queue to this ledger. Read-only single-slot use requires schema 2. [Parallel slots and edits](parallel.md) upgrade the database to schema 3. Back up an idle database first and use matching versions of all scripts. For managed attempts use the dispatcher for submission, interruption and recovery. Use this CLI for planning, status, evidence checks and reconciliation of confirmed failures.
 
 - Use Python 3.12 or newer with `-I -B`. Use an absolute path to the installed `scripts/shift.py`. Install the entire skill folder, including its sibling modules. The examples below use a repository checkout and uv.
 - Keep the ledger, private reports and approved plan outside the workers' write scope. Prefer a local, access-controlled directory outside the checkout. Avoid network filesystems and synced directories. Newly created databases should be protected by the owning account. A SQLite file, its journal and the history may contain private identifiers.

@@ -1,6 +1,6 @@
 # Background Codex workers on Windows
 
-Use the [dispatcher](../scripts/dispatcher.py) for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For changes to the checkout or tasks that need more permissions, use the regular supervised handoff.
+This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For multiple slots, code changes and joint testing, see [parallel edits and integration](parallel.md).
 
 ## Before the first job
 

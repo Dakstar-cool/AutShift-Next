@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run explicitly queued, read-only Codex workers in bounded Windows jobs."""
+"""Dispatch Codex reviews or explicitly approved Git worktree edits on Windows."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from copy import copy
 import json
 import os
 from pathlib import Path
@@ -16,7 +18,9 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dispatch_queue as queue
+import edit_jobs
 import ledger
+import worktrees
 
 
 def cli():
@@ -34,18 +38,36 @@ def cli():
             cmd.add_argument("--prompt-file", type=Path, required=True, help="UTF-8, max 64 KiB")
         return cmd
 
-    submit = command("submit", "Claim and queue one approved task", attempt=True, prompt=True, cwd=True)
-    submit.add_argument("--plan", type=int, required=True)
-    submit.add_argument("--task", required=True)
+    def limits(cmd):
+        cmd.add_argument("--cpu-percent", type=int, default=25, help="total CPU budget across slots")
+        cmd.add_argument("--memory-mib", type=int, default=2048, help="total commit budget across slots")
+        cmd.add_argument("--timeout", type=int, default=300, help="seconds per turn or test batch")
+
+    submit = command("submit", "Claim a read-only task", attempt=True, prompt=True, cwd=True)
+    edit = command("submit-edit", "Claim a task in a new Git worktree",
+                   attempt=True, prompt=True, cwd=True)
+    for cmd in (submit, edit):
+        cmd.add_argument("--plan", type=int, required=True)
+        cmd.add_argument("--task", required=True)
+        cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
     submit.add_argument("--candidate", help="confirmed build for prerequisites")
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
-    submit.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
+    edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
+    edit.add_argument("--test", action="append", required=True, help="trusted unittest file, repeatable")
+    integrate = command("integrate", "Retest selected edits together and create a local branch")
+    integrate.add_argument("--attempt", action="append", required=True)
+    integrate.add_argument("--test", action="append", default=[], help="additional trusted unittest file")
+    limits(integrate)
+    for cmd in (integrate, command("integration", "Read a local integration receipt"),
+                command("recover-integration", "Reconcile a stopped integration with the Git ref")):
+        cmd.add_argument("--branch", required=True, help="name below autshift/")
     for action, mode in (("serve", "in this console"), ("start", "in the background")):
         worker = command(action, f"Process the queue {mode} on Windows", cwd=True)
         worker.add_argument("--codex", type=Path, required=True, help="absolute path to codex.exe")
-        worker.add_argument("--cpu-percent", type=int, default=25)
-        worker.add_argument("--memory-mib", type=int, default=2048)
-        worker.add_argument("--timeout", type=int, default=300, help="seconds per turn")
+        limits(worker)
+        worker.add_argument("--jobs", type=int, default=1, help="1..8 concurrent slots")
+        worker.add_argument("--allow-edits", action="store_true",
+                            help="enable isolated edits and run approved tests as this user")
         worker.add_argument("--idle", type=int, default=60, help="exit after N idle seconds")
         if action == "serve":
             worker.add_argument("--token", help=argparse.SUPPRESS)
@@ -56,6 +78,9 @@ def cli():
     command("shutdown", "Drain the current turn and leave pending jobs queued")
     recover = command("recover", "Release an unresolved job after confirming it stopped", attempt=True)
     recover.add_argument("--stopped", action="store_true", required=True)
+    retry = command("retry-checks", "Rerun interrupted tests on the same saved snapshot", attempt=True)
+    retry.add_argument("--stopped", action="store_true", required=True)
+    retry.add_argument("--timeout", type=int, default=300)
     return p.parse_args()
 
 
@@ -72,9 +97,18 @@ def prompt_file(path):
     return prompt
 
 
-def check_worker(args):
+def check_limits(args):
     if os.name != "nt":
         raise ValueError("worker execution requires Windows Job Objects")
+    jobs = getattr(args, "jobs", 1)
+    if not (1 <= jobs <= 8 and jobs <= args.cpu_percent <= 100
+            and jobs <= args.memory_mib <= 2**30 and 1 <= args.timeout <= 86400
+            and 1 <= getattr(args, "idle", 1) <= 86400):
+        raise ValueError("use 1..8 slots with positive CPU and MiB each, CPU up to 100 and seconds 1..86400")
+
+
+def check_worker(args):
+    check_limits(args)
     if not args.codex.is_absolute():
         raise ValueError("provide the absolute path to the native codex.exe")
     args.codex = args.codex.resolve(strict=True)
@@ -82,9 +116,6 @@ def check_worker(args):
         raise ValueError("expected a trusted codex.exe")
     if args.codex.is_relative_to(args.cwd):
         raise ValueError("use an installed codex.exe outside the project")
-    if not (1 <= args.cpu_percent <= 100 and 1 <= args.memory_mib <= 2**30
-            and 1 <= args.timeout <= 86400 and 1 <= args.idle <= 86400):
-        raise ValueError("invalid limits; CPU 1..100, positive MiB, seconds 1..86400")
 
 
 def server_args(exe):
@@ -126,11 +157,18 @@ def execute(args, work):
     attempt = work["attempt"]
     stage = "bootstrap"
     try:
-        with worker(args) as (proc, client):
+        launch_args = copy(args)
+        prompt = work["prompt"]
+        if work.get("edit"):
+            stage = "worktree"
+            launch_args.cwd, prompt = edit_jobs.prepare(args, work)
+            stage = "bootstrap"
+        with worker(launch_args) as (proc, client):
             stage = "model"
             model = client.catalog_model(work["model"])
             stage = "thread"
-            thread = client.open(str(args.cwd), work["thread"], model=model)
+            thread = client.open(str(launch_args.cwd), work["thread"], model=model,
+                                 writable=bool(work.get("edit")))
             if work["thread"]:
                 history = client.read(thread)
                 turns = history["turns"]
@@ -141,7 +179,7 @@ def execute(args, work):
                 if not queue.opened(store, attempt, thread, proc.limits, model):
                     return
             stage = "start"
-            turn = client.start(thread, work["prompt"])
+            turn = client.start(thread, prompt)
             with ledger.session(args.db) as store:
                 queue.bind(store, attempt, thread, turn)
             stage = "wait"
@@ -154,9 +192,13 @@ def execute(args, work):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass  # The private Job Object closes the remaining child tree on scope exit.
+        stage = "checks"
+        outcome = edit_jobs.check(args, work, result) if work.get("edit") else None
         with ledger.session(args.db) as store:
             queue.finish(store, attempt, thread, turn, result["status"], result["text"],
                          result.get("error"))
+            if outcome:
+                edit_jobs.record(store, attempt, outcome)
     except (Exception, KeyboardInterrupt) as exc:
         # Never put server errors, private paths or prompts in the shared history.
         error = f"{stage}/{type(exc).__name__}"
@@ -167,28 +209,53 @@ def execute(args, work):
         raise RuntimeError(f"unresolved dispatch ({error}); inspect status before recovery") from None
 
 
+def dispatch_loop(args, token):
+    slots = getattr(args, "jobs", 1)
+    per_job = copy(args)
+    per_job.cpu_percent //= slots
+    per_job.memory_mib //= slots
+    pending = set()
+    draining = False
+    deadline = time.monotonic() + args.idle
+    with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="autshift") as pool:
+        while True:
+            while not draining and len(pending) < slots:
+                with ledger.session(args.db) as store:
+                    work = queue.take(store, token, per_job.cpu_percent, per_job.memory_mib,
+                                      slots, getattr(args, "allow_edits", False))
+                if work == "shutdown":
+                    draining = True
+                    break
+                if work is None:
+                    break
+                pending.add(pool.submit(execute, per_job, work))
+            if pending:
+                done, pending = wait(pending, timeout=0.35, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+                deadline = time.monotonic() + args.idle
+            elif draining or time.monotonic() >= deadline:
+                break
+            else:
+                time.sleep(0.35)
+
+
+def prepare_queue(store, args):
+    queue.setup(store, args.cwd)
+    if getattr(args, "jobs", 1) > 1 or getattr(args, "allow_edits", False):
+        edit_jobs.enable(store)
+
+
 def serve(args):
     token = args.token or uuid.uuid4().hex
     with queue.exclusive(args.db):
         with ledger.session(args.db) as store:
-            queue.setup(store, args.cwd)
+            prepare_queue(store, args)
             if not args.token:
                 queue.reserve(store, token)
             queue.begin(store, token)
         try:
-            deadline = time.monotonic() + args.idle
-            while True:
-                with ledger.session(args.db) as store:
-                    work = queue.take(store, token, args.cpu_percent, args.memory_mib)
-                if work == "shutdown":
-                    break
-                if work:
-                    execute(args, work)
-                    deadline = time.monotonic() + args.idle
-                elif time.monotonic() >= deadline:
-                    break
-                else:
-                    time.sleep(0.35)
+            dispatch_loop(args, token)
         except ledger.Conflict as exc:
             with ledger.session(args.db) as store:
                 store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
@@ -204,10 +271,11 @@ def launch(args):
     import background
     token = uuid.uuid4().hex
     with queue.exclusive(args.db), ledger.session(args.db) as store:
-        queue.setup(store, args.cwd)
+        prepare_queue(store, args)
         queue.reserve(store, token)
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
-                             args.cpu_percent, args.memory_mib, args.timeout, args.idle, token)
+                             args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
+                             args.jobs, args.allow_edits)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         with ledger.session(args.db, readonly=True) as store:
@@ -230,9 +298,19 @@ def run(args):
     if action in ("start", "serve"):
         check_worker(args)
         return serve(args) if action == "serve" else launch(args)
+    if action in ("integrate", "integration", "recover-integration"):
+        import integration
+        if action == "integrate":
+            check_limits(args)
+        return integration.run(args)
     if action == "recover":
         with queue.exclusive(args.db), ledger.session(args.db) as store:
             return queue.recover(store, args.attempt)
+    if action == "retry-checks":
+        if os.name != "nt" or not 1 <= args.timeout <= 86400:
+            raise ValueError("use Windows and a timeout of 1..86400 seconds")
+        with queue.exclusive(args.db):
+            return edit_jobs.retry(args)
     if action == "status":
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
@@ -241,14 +319,19 @@ def run(args):
                 status["active"] = False
         except ledger.Conflict:
             status["active"] = True
-        status["recovery_needed"] = any(
+        status["recovery_needed"] = bool(not status["active"] and status["pending_integrations"]) or any(
             row["state"] == "uncertain" or
             (not status["active"] and row["state"] in ("starting", "running"))
             for row in status["jobs"])
         return status
     if hasattr(args, "prompt_file"):
         prompt = prompt_file(args.prompt_file)
+    if action == "submit-edit":
+        revision = worktrees.base(args.cwd)
     with ledger.session(args.db, readonly=action == "result") as store:
+        if action == "submit-edit":
+            queue.setup(store, args.cwd)
+            return edit_jobs.submit(store, args, prompt, revision)
         if action == "submit":
             queue.setup(store, args.cwd)
             return queue.submit(store, args.task, args.plan, args.attempt, args.candidate,
@@ -282,7 +365,9 @@ def main():
         print("Check ledger, installation, lock and file permissions.", file=sys.stderr)
         return 4
     print(json.dumps(result, sort_keys=True))
-    return 0
+    if args.action == "retry-checks":
+        return 0 if result["stage"] == "passed" else 1
+    return 1 if args.action == "integrate" and result["stage"] != "integrated" else 0
 
 
 if __name__ == "__main__":

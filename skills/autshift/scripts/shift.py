@@ -112,6 +112,16 @@ def run(args):
         candidate = sources.git_candidate(args.git) if args.git else args.candidate
         if candidate is not None:
             verify.identifier(candidate, "candidate")
+    proven_ancestor = None
+    if action == "accept" and args.git:
+        with ledger.session(args.db, readonly=True) as reader:
+            integrated = reader.integration_commit(args.attempt)
+        if integrated and integrated != candidate:
+            import worktrees
+            try:
+                proven_ancestor = worktrees.confirm_descendant(args.git, integrated, candidate)
+            except ValueError:
+                raise ledger.Conflict("cannot establish ancestry of the tested commit") from None
 
     readonly = action in ("show", "history", "assignment", "plan")
     with ledger.session(args.db, initialize=action == "init", readonly=readonly) as store:
@@ -136,7 +146,8 @@ def run(args):
         if action == "stop":
             return store.stop(args.attempt)
         if action == "accept":
-            return store.accept(args.attempt, candidate, report, evidence, args.after_check)
+            return store.accept(args.attempt, candidate, report, evidence, args.after_check,
+                                proven_ancestor=proven_ancestor)
         raise ValueError("unrecognized command")
 
 

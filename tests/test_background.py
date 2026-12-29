@@ -106,6 +106,13 @@ class WindowsLaunchTests(unittest.TestCase):
                 self.assertTrue(result["isolated"] and result["no_bytecode"])
                 self.assertFalse(list(self.root.glob("autshift-*")))
 
+    def test_parallel_flags_are_explicit_and_bounded(self):
+        command = background._command(*self.args, 2, True)
+        self.assertTrue(command.endswith("--jobs 2 --allow-edits"))
+        for jobs, edits in [(0, True), (9, False), (True, False), (2, "true")]:
+            with self.assertRaises(ValueError):
+                background._command(*self.args, jobs, edits)
+
     def test_script_launch_error_is_nonzero(self):
         missing = str(self.root / "not-installed.exe")
         with patch.object(background, "_command", return_value=subprocess.list2cmdline([missing])):

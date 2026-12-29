@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bounded edit assignments, with a durable distinction between a reply and tested code."""
+
+import json
+from pathlib import Path
+import uuid
+
+import dispatch_queue as queue
+import ledger
+import test_runner
+import worktrees
+
+
+DDL = (
+    """CREATE TABLE edits (
+        attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
+        revision TEXT NOT NULL, worktree TEXT NOT NULL UNIQUE,
+        paths TEXT NOT NULL, tests TEXT NOT NULL, stage TEXT NOT NULL,
+        snapshot TEXT, files TEXT, checks TEXT, error TEXT, integration TEXT
+    )""",
+    """CREATE TABLE integrations (
+        branch TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+        revision TEXT NOT NULL, attempts TEXT NOT NULL, tests TEXT NOT NULL,
+        worktree TEXT NOT NULL UNIQUE, stage TEXT NOT NULL,
+        candidate TEXT, checks TEXT, error TEXT
+    )""",
+    "DROP INDEX one_active_worker",
+)
+
+
+def enable(store):
+    """Call under the dispatcher lock, or before the first assignment on an idle v2 ledger."""
+    service = queue.service(store)
+    if store.db.execute("PRAGMA user_version").fetchone()[0] == ledger.TEAM_SCHEMA:
+        return
+    if service["pid"] is not None:
+        raise ledger.Conflict("stop the previous dispatcher before upgrading to parallel jobs")
+    for stmt in DDL:
+        store.db.execute(stmt)
+    store.db.execute(f"PRAGMA user_version={ledger.TEAM_SCHEMA}")
+    store.log("enable_parallel")
+
+
+def submit(store, args, prompt, revision):
+    enable(store)
+    paths = worktrees.validate_paths(args.allow_file)
+    tests = test_runner.validate_tests(args.test)
+    if len(paths) > 64:
+        raise ValueError("specify at most 64 exact files")
+    claimed = queue.submit(store, args.task, args.plan, args.attempt, revision, prompt,
+                           model=args.model)
+    # Opaque names avoid user-controlled path components and Windows device names.
+    target = args.db.parent / ("as-w-" + uuid.uuid4().hex)
+    store.db.execute(
+        """INSERT INTO edits(attempt,revision,worktree,paths,tests,stage)
+           VALUES(?,?,?,?,?,'queued')""", (args.attempt, revision, str(target),
+                                          ledger.encode(paths), ledger.encode(tests)))
+    store.log("edit_requested", args.attempt, revision=revision, paths=paths, tests=tests)
+    return claimed | {"revision": revision, "worktree": str(target), "paths": paths, "tests": tests}
+
+
+def prepare(args, work):
+    edit = work["edit"]
+    target = Path(edit["worktree"])
+    worktrees.create(args.cwd, target, edit["revision"])
+    with ledger.session(args.db) as store:
+        store.log("worktree_ready", work["attempt"], revision=edit["revision"])
+    prompt = (
+        "Work only in this isolated Git worktree. Modify only these exact relative files: "
+        + edit["paths"] + ". Make the requested changes on disk. Do not commit, stage, "
+        "use other worktrees, modify Git metadata, install dependencies, access the network, "
+        "or run tests. After this turn the coordinator runs the approved tests separately: "
+        + edit["tests"] + ". Briefly report what changed and any blockers.\n\n" + work["prompt"])
+    return target, prompt
+
+
+def check(args, work, result):
+    """The Codex job has closed. Test only a validated Git snapshot, then recheck it."""
+    edit = work["edit"]
+    attempt = work["attempt"]
+    target = Path(edit["worktree"])
+    if result["status"] != "completed":
+        return {"stage": result["status"]}
+    with ledger.session(args.db) as store:
+        store.db.execute("UPDATE dispatch_jobs SET answer=? WHERE attempt=?",
+                         (result.get("text", ""), attempt))
+        store.db.execute("UPDATE edits SET stage='checking' WHERE attempt=?", (attempt,))
+        store.log("worker_checks_started", attempt)
+    try:
+        snap = worktrees.snapshot(args.cwd, target, edit["revision"], json.loads(edit["paths"]))
+    except (ValueError, OSError):
+        return {"stage": "failed", "error": "snapshot_rejected"}
+    with ledger.session(args.db) as store:
+        store.db.execute("UPDATE edits SET snapshot=?,files=? WHERE attempt=?",
+                         (snap["commit"], ledger.encode(snap["files"]), attempt))
+        store.log("worker_snapshot", attempt, **snap)
+    return _test(args.cwd, target, edit["revision"], snap, json.loads(edit["tests"]),
+                 args.cpu_percent, args.memory_mib, args.timeout)
+
+
+def _test(repo, target, revision, snap, tests, cpu, memory, timeout):
+    outcome = {"stage": "failed", "snapshot": snap["commit"], "files": snap["files"]}
+    try:
+        checks = test_runner.run(target, tests, cpu, memory, timeout)
+        outcome["checks"] = checks
+        if not checks["passed"]:
+            outcome["error"] = checks["reason"]
+        elif worktrees.base(target) != snap["commit"] or worktrees.base(repo) != revision:
+            outcome["error"] = "checkout_changed"
+        else:
+            outcome["stage"] = "passed"
+    except (ValueError, OSError):
+        outcome["error"] = "checkout_changed"
+    return outcome
+
+
+def retry(args):
+    """Caller confirms all former writers stopped and holds the service lock."""
+    with ledger.session(args.db, readonly=True) as store:
+        item = queue.show(store, args.attempt)
+        edit = item.get("edit")
+        repo = Path(queue.service(store)["cwd"])
+        if (not edit or edit["stage"] != "checking" or not edit["snapshot"]
+                or item["state"] not in ("running", "uncertain") or item["answer"] is None):
+            raise ledger.Conflict("expected an interrupted test batch with a saved snapshot")
+    target = Path(edit["worktree"])
+    if worktrees.base(target) != edit["snapshot"] or worktrees.base(repo) != edit["revision"]:
+        raise ledger.Conflict("checkouts changed after the interruption")
+    snap = {"commit": edit["snapshot"], "files": edit["files"]}
+    outcome = _test(repo, target, edit["revision"], snap, edit["tests"],
+                    item["limits"]["cpu_percent"], item["limits"]["memory_mib"], args.timeout)
+    with ledger.session(args.db) as store:
+        queue.finish(store, args.attempt, item["thread"], item["turn"], "completed", item["answer"])
+        store.db.execute("UPDATE dispatcher SET pid=NULL,shutdown=1,error=NULL")
+        store.log("worker_checks_retried", args.attempt)
+        record(store, args.attempt, outcome)
+    return outcome
+
+
+def record(store, attempt, outcome):
+    stage, error = outcome["stage"], outcome.get("error")
+    store.db.execute(
+        """UPDATE edits SET stage=?,snapshot=?,files=?,checks=?,error=? WHERE attempt=?""",
+        (stage, outcome.get("snapshot"), ledger.encode(outcome.get("files")),
+         ledger.encode(outcome.get("checks")), error, attempt))
+    store.log("edit_finished", attempt, **outcome)
+    if error:
+        store.db.execute("UPDATE dispatcher SET shutdown=1,error=?", (error,))

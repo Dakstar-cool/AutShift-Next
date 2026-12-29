@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import queue
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -27,6 +28,11 @@ def notice(status="completed", *, thread="t", turn="u", items=None, error=None):
 
 def message(text, phase="final_answer"):
     return {"type": "agentMessage", "text": text, "phase": phase}
+
+
+def workspace(roots):
+    return {"type": "workspaceWrite", "writableRoots": roots, "networkAccess": False,
+            "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
 
 
 class Server:
@@ -112,6 +118,94 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(self.server.calls("thread/start"))
         with self.assertRaises(ValueError):
             self.client.start("t", "do nothing")
+
+    def test_workspace_write_is_explicit_and_scoped_to_one_thread_and_directory(self):
+        root = str(Path.cwd().resolve())
+        self.server.settings.update(model="normal", sandbox=workspace([]))
+        writer = self.client.open(root, model="normal", writable=True)
+        opened = self.server.calls("thread/start")[0]
+        self.assertEqual(opened["sandbox"], "workspace-write")
+        self.assertEqual(opened["config"]["sandbox_workspace_write"], {
+            "writable_roots": [], "network_access": False,
+            "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True,
+        })
+        self.assertEqual(opened["model"], "normal")
+        self.server.thread["id"] = "reader"
+        self.server.settings["sandbox"] = {"type": "readOnly", "networkAccess": False}
+        reader = self.client.open(root)
+        self.client.start(writer, "worker")
+        self.client.start(reader, "review")
+        first, second = self.server.calls("turn/start")
+        self.assertEqual(first["sandboxPolicy"], workspace([root]))
+        self.assertEqual(first["cwd"], root)
+        self.assertEqual(second["sandboxPolicy"], self.server.settings["sandbox"])
+        for request in (opened, first, second):
+            self.assertEqual(request["approvalPolicy"], "never")
+            self.assertEqual(request["approvalsReviewer"], "user")
+        self.assertFalse(any(str(r.get("method")).startswith("config/") for r in self.server.sent))
+
+    def test_explicit_cwd_is_allowed_and_resuming_read_only_drops_write_access(self):
+        self.server.settings["sandbox"] = workspace([str(Path.cwd())])
+        thread = self.client.open(Path.cwd(), writable=True)
+        self.server.settings["sandbox"] = {"type": "readOnly", "networkAccess": False}
+        self.client.open(Path.cwd(), thread)
+        self.client.start(thread, "review")
+        self.assertEqual(self.server.calls("turn/start")[0]["sandboxPolicy"], self.server.settings["sandbox"])
+
+    def test_no_write_resume_or_implicit_truthy_opt_in(self):
+        with self.assertRaises(ValueError):
+            self.client.open(Path.cwd(), "t", writable=True)
+        for bad in (1, "false", "true", None):
+            with self.assertRaises(ValueError):
+                self.client.open(Path.cwd(), writable=bad)
+        self.assertFalse(self.server.calls("thread/start"))
+        self.assertFalse(self.server.calls("thread/resume"))
+
+    def test_writer_refuses_directory_replaced_after_open(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "checkout"
+            root.mkdir()
+            self.server.settings.update(cwd=str(root), sandbox=workspace([]))
+            self.server.thread["cwd"] = str(root)
+            thread = self.client.open(root, writable=True)
+            root.rename(root.with_name("old"))
+            root.mkdir()
+            with self.assertRaises(RuntimeError):
+                self.client.start(thread, "do nothing")
+            self.assertFalse(self.server.calls("turn/start"))
+
+    def test_writer_refuses_incomplete_or_excessive_permissions(self):
+        cwd = Path.cwd()
+        for field in workspace([]):
+            policy = workspace([])
+            del policy[field]
+            self.server.settings["sandbox"] = policy
+            with self.subTest(missing=field), self.assertRaises(RuntimeError):
+                self.client.open(cwd, writable=True)
+        for patch in (
+            {"type": "externalSandbox"}, {"type": "dangerFullAccess"}, {"type": "readOnly"},
+            {"networkAccess": True}, {"networkAccess": 0}, {"excludeTmpdirEnvVar": False},
+            {"excludeSlashTmp": False}, {"excludeSlashTmp": 1}, {"writableRoots": None},
+            {"writableRoots": [str(cwd.parent)]}, {"writableRoots": ["."]},
+            {"writableRoots": [str(cwd), str(cwd.parent)]}, {"extraAccess": True},
+        ):
+            self.server.settings["sandbox"] = workspace([]) | patch
+            with self.subTest(patch=patch), self.assertRaises(RuntimeError):
+                self.client.open(cwd, writable=True)
+        with self.assertRaises(ValueError):
+            self.client.start("t", "unverified")
+        self.assertFalse(self.server.calls("turn/start"))
+
+    def test_writer_refuses_prior_history_fork_and_reused_thread_id(self):
+        self.server.settings["sandbox"] = workspace([])
+        for name, value in (("turns", [{"id": "old"}]), ("forkedFromId", "old"), ("parentThreadId", "old")):
+            self.server.thread[name] = value
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                self.client.open(Path.cwd(), writable=True)
+            self.server.thread[name] = [] if name == "turns" else None
+        self.client.open(Path.cwd(), writable=True)
+        with self.assertRaises(RuntimeError):
+            self.client.open(Path.cwd(), writable=True)
 
     def test_select_only_visible_models_and_confirm_effective_model(self):
         self.server.replies["model/list"] = {"data": [

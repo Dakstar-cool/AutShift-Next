@@ -62,7 +62,7 @@ def setup(store, cwd):
 
 
 def service(store):
-    if store.db.execute("PRAGMA user_version").fetchone()[0] != ledger.DISPATCH_SCHEMA:
+    if store.db.execute("PRAGMA user_version").fetchone()[0] < ledger.DISPATCH_SCHEMA:
         raise ledger.Conflict("queue not initialized; submit a task or start the dispatcher")
     return store.db.execute("SELECT * FROM dispatcher WHERE singleton=1").fetchone()
 
@@ -86,6 +86,11 @@ def submit(store, task, version, attempt, candidate, prompt, resume_from=None, m
         verify.identifier(model, "model")
     if resume_from is not None:
         parent = previous(store, resume_from)
+        if store.db.execute(
+            """SELECT 1 FROM dispatch_jobs WHERE resume_from=?
+               AND state IN ('queued','starting','running','uncertain')""", (resume_from,)
+        ).fetchone():
+            raise ledger.Conflict("this continuation is already scheduled")
         model = model or parent["model"]
     claimed = store.claim(task, version, "codex", attempt, candidate)
     store.db.execute(
@@ -97,6 +102,8 @@ def submit(store, task, version, attempt, candidate, prompt, resume_from=None, m
 
 def previous(store, attempt):
     row = job(store, attempt)
+    if store.edit(attempt):
+        raise ledger.Conflict("editing threads cannot be reused")
     current = store.current(attempt)
     if (row["state"] != "completed" or not row["thread"] or not row["turn"]
             or current["stopped"] or current["state"] not in ("review", "verified")):
@@ -112,7 +119,16 @@ def previous(store, attempt):
     return row
 
 
+def pending_integrations(store):
+    if store.db.execute("PRAGMA user_version").fetchone()[0] != ledger.TEAM_SCHEMA:
+        return []
+    return [dict(row) for row in store.db.execute(
+        "SELECT branch,stage FROM integrations WHERE stage NOT IN ('failed','integrated')")]
+
+
 def reserve(store, token):
+    if pending_integrations(store):
+        raise ledger.Conflict("recover the interrupted integration before restarting")
     if store.db.execute(
         "SELECT 1 FROM dispatch_jobs WHERE state IN ('starting','running','uncertain')"
     ).fetchone():
@@ -128,10 +144,17 @@ def begin(store, token):
     store.log("dispatcher_start", pid=os.getpid())
 
 
-def take(store, token, cpu_percent, memory_mib):
+def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
     info = service(store)
     if info["token"] != token or info["shutdown"]:
         return "shutdown"
+    active = store.db.execute(
+        "SELECT state FROM dispatch_jobs WHERE state IN ('starting','running','uncertain')"
+    ).fetchall()
+    if any(item["state"] == "uncertain" for item in active):
+        return "shutdown"
+    if len(active) >= jobs:
+        return None
     row = store.db.execute(
         "SELECT * FROM dispatch_jobs WHERE state='queued' ORDER BY seq LIMIT 1").fetchone()
     if not row:
@@ -149,9 +172,15 @@ def take(store, token, cpu_percent, memory_mib):
             or need.get("cpu", 0) * 100 > cpu_percent * (os.cpu_count() or 1)):
         raise ledger.Conflict("configured caps are below the declared task requirements")
     parent = previous(store, row["resume_from"]) if row["resume_from"] else None
+    edit = store.edit(attempt)
+    if edit:
+        if not allow_edits:
+            raise ledger.Conflict("editing requires explicit --allow-edits at launch")
+        store.db.execute("UPDATE edits SET stage='editing' WHERE attempt=?", (attempt,))
     store.db.execute("UPDATE dispatch_jobs SET state='starting' WHERE attempt=?", (attempt,))
     store.log("dispatch", attempt, cpu_percent=cpu_percent, memory_mib=memory_mib)
     return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
+            "edit": dict(edit) if edit else None,
             "thread": parent["thread"] if parent else None,
             "turn": parent["turn"] if parent else None}
 
@@ -164,7 +193,9 @@ def opened(store, attempt, thread, limits, model):
     if row["resume_from"]:
         if previous(store, row["resume_from"])["thread"] != thread:
             raise ledger.Conflict("unexpected chat")
-    elif store.db.execute("SELECT 1 FROM attempts WHERE thread=?", (thread,)).fetchone():
+    elif store.db.execute("""SELECT 1 FROM attempts WHERE thread=?
+                             UNION ALL SELECT 1 FROM dispatch_jobs WHERE thread=?""",
+                          (thread, thread)).fetchone():
         raise ledger.Conflict("expected a fresh chat")
     store.db.execute("UPDATE dispatch_jobs SET thread=?,limits=?,model=? WHERE attempt=?",
                      (thread, ledger.encode(limits), model, attempt))
@@ -197,10 +228,13 @@ def uncertain(store, attempt, error):
     store.db.execute(
         """UPDATE dispatch_jobs SET state='uncertain',error=? WHERE attempt=?
            AND state IN ('starting','running')""", (error, attempt))
+    store.db.execute("UPDATE dispatcher SET shutdown=1,error=?", (error,))
     store.log("dispatch_uncertain", attempt, error=error)
 
 
 def cancel(store, attempt):
+    if store.edit(attempt):
+        store.db.execute("UPDATE edits SET stage='cancelled' WHERE attempt=?", (attempt,))
     store.db.execute(
         """UPDATE dispatch_jobs SET state='cancelled',prompt=NULL,control=NULL,
            delivery=CASE WHEN control IS NULL THEN delivery ELSE 'cancelled' END WHERE attempt=?""",
@@ -210,6 +244,9 @@ def cancel(store, attempt):
 
 def request(store, attempt, instruction=None):
     row = job(store, attempt)
+    edit = store.edit(attempt)
+    if edit and edit["stage"] == "checking":
+        raise ledger.Conflict("the turn has ended; local checks are in progress")
     if row["state"] == "queued" and instruction is None:
         cancel(store, attempt)
         return {"state": "cancelled"}
@@ -264,10 +301,21 @@ def show(store, attempt=None):
         data = {k: row[k] for k in ("attempt", "plan", "task", "state", "thread", "turn",
                                     "resume_from", "answer", "error", "delivery", "model")}
         data["limits"] = json.loads(row["limits"]) if row["limits"] else None
+        edit = store.edit(attempt)
+        if edit:
+            data["edit"] = dict(edit)
+            for name in ("paths", "tests", "files", "checks"):
+                if edit[name] is not None:
+                    data["edit"][name] = json.loads(edit[name])
         return data
     rows = store.db.execute(
         """SELECT j.attempt,a.task,j.state,j.error,j.thread,a.turn,j.delivery
            FROM dispatch_jobs j JOIN attempts a ON a.id=j.attempt
            WHERE a.plan=? ORDER BY j.seq""", (store.version,))
+    jobs = [dict(row) for row in rows]
+    if store.db.execute("PRAGMA user_version").fetchone()[0] == ledger.TEAM_SCHEMA:
+        stages = dict(store.db.execute("SELECT attempt,stage FROM edits"))
+        for item in jobs:
+            item["edit_stage"] = stages.get(item["attempt"])
     return {"pid": info["pid"], "draining": bool(info["shutdown"]), "error": info["error"],
-            "jobs": [dict(row) for row in rows]}
+            "jobs": jobs, "pending_integrations": pending_integrations(store)}

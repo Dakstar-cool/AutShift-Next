@@ -1,0 +1,9 @@
+In this trusted AutShift project, fix nvidia_snapshot() in skills/autshift/scripts/resources.py so impossible NVIDIA readings cause the entire snapshot to return None.
+Require busy_percent in [0,100], total_mib > 0 and free_mib in [0,total_mib], preserve zero free memory, valid boundary readings and the current output schema.
+Update tests/test_resources.py only, with regression cases for each invalid condition, mixed good and bad rows, and valid boundary readings.
+Follow the existing mock approach, never query actual hardware.
+Do not remove or relax any existing test.
+No dependencies.
+Read only these two files.
+No tests or Git commands are needed from you.
+Respond in Russian in two sentences.

@@ -7,9 +7,9 @@
 
 AutShift coordinates development in Codex from a plan you approve. It assigns independent work, keeps track of unfinished tasks and helps you review the integrated result. Use it for an overnight shift or a handoff during the day.
 
-This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite, validates dependencies after a restart and checks evidence against a specific build. On Windows, an optional dispatcher can run read-only reviews in dedicated Codex chats under CPU and memory limits.
+This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite and checks evidence against a specific build. On Windows, independent Codex chats can edit separate Git worktrees, run their assigned tests and contribute to a locally tested integration branch.
 
-[Local workflow](#run-a-local-shift) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Delivery plan (Russian)](docs/local-core.ru.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -95,11 +95,19 @@ Two processes compete for one task. The winning attempt fails, the coordinator r
 
 Keep the database and trusted evidence outside the worker's write scope. The ledger records actions you take. Its recommendations do not start jobs, reserve hardware or stop processes. For one-off work you can use the checker below without creating a database.
 
+## Parallel development on Windows
+
+Follow the [PowerShell walkthrough](skills/autshift/references/parallel.md) to queue approved edits with exact file lists and Python unittest files. Use `--allow-edits --jobs 2` for two workers. The dispatcher divides CPU and memory across the configured slots, checks the changes and runs tests in each worker's worktree. The `integrate` command retests the combined result before creating a new local `autshift/` branch. Your checkout stays on its original commit.
+
+**Use trusted code.** Local tests run with your account permissions. Job Objects cap resources. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits or parallel slots, which upgrade it to schema 3.
+
+In the [live trial](docs/parallel.ru.md), two chats overlapped for about 59 seconds. They fixed JSON number overflow and inconsistent GPU readings. All 37 checks passed on the [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.
+
 ## Run background reviews on Windows
 
-Follow the [PowerShell walkthrough](skills/autshift/references/dispatcher.md) to submit an approved task and start the dispatcher. It processes one turn at a time through the native Codex App Server. You can steer an active turn, interrupt it or continue the latest completed chat. A lost connection requires reconciliation before a retry. Completed answers still need independent review.
+Use the [read-only workflow](skills/autshift/references/dispatcher.md) to submit a review. By default one slot processes turns through the native Codex App Server. You can steer an active turn, interrupt it or continue the latest completed review chat. A lost connection requires reconciliation before a retry. Completed answers still need independent review.
 
-The defaults are 25% CPU and 2048 MiB of committed memory for the local worker tree. Jobs use the signed-in ChatGPT account. The first queue operation upgrades the ledger to schema 2. Back up an existing idle ledger before use. Scheduling and timed reports remain separate.
+The default total budget is 25% CPU and 2048 MiB of committed memory. Jobs use the signed-in ChatGPT account. A single-slot review queue uses schema 2 or later. Scheduling and timed reports remain separate.
 
 The [opt-in live test](tests/live_dispatch.py) sends two source reviews to Codex and interrupts a follow-up. The regular unit suite runs offline. See [measurements and results in Russian](docs/dispatcher.ru.md).
 

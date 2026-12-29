@@ -1,0 +1,31 @@
+{
+  "v": 1,
+  "plan": 1,
+  "goal": "finite-json",
+  "tasks": [
+    {
+      "id": "finite-json",
+      "depends_on": [],
+      "priority": 1,
+      "required": [
+        "regression"
+      ],
+      "resources": {
+        "cpu": 1,
+        "memory_mib": 512
+      }
+    },
+    {
+      "id": "gpu-telemetry",
+      "depends_on": [],
+      "priority": 1,
+      "required": [
+        "regression"
+      ],
+      "resources": {
+        "cpu": 1,
+        "memory_mib": 512
+      }
+    }
+  ]
+}

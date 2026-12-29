@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local, detached Git candidates for trusted projects. Never clean up user files."""
+
+from functools import wraps
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+
+import sources
+
+
+_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_UNSAFE = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff\\:*?"<>|\[\]{}]')
+_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
+
+
+def _safe(operation):
+    @wraps(operation)
+    def checked(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
+            raise ValueError("local Git operation unavailable or timed out") from None
+    return checked
+
+
+def validate_paths(paths: list[str]) -> list[str]:
+    """Return a copy of the exact file allowlist, rejecting ambiguous spellings."""
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("expected a nonempty file list")
+    seen = set()
+    for path in paths:
+        if not isinstance(path, str) or _UNSAFE.search(path) or path.startswith("-"):
+            raise ValueError("expected an exact relative file path")
+        for part in path.split("/"):
+            if (not part or part != part.strip() or part.endswith(".")
+                    or part.casefold() in (".git", ".gitmodules")
+                    or re.fullmatch(r"git~[0-9]+", part, re.I)
+                    or _DEVICE.fullmatch(part.split(".", 1)[0].rstrip())):
+                raise ValueError("unsafe path component")
+        if path.casefold() in seen:
+            raise ValueError("duplicate or ambiguous file path")
+        seen.add(path.casefold())
+    return paths.copy()
+
+
+def _git(directory, *args, data=b"", missing=False):
+    git = shutil.which("git")
+    if not git:
+        raise ValueError("Git unavailable")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_LITERAL_PATHSPECS="1",
+               GIT_AUTHOR_NAME="AutShift", GIT_COMMITTER_NAME="AutShift",
+               GIT_AUTHOR_EMAIL="autshift@noreply.invalid", GIT_COMMITTER_EMAIL="autshift@noreply.invalid")
+    cmd = [os.path.abspath(git), "-C", str(directory), "-c", "core.hooksPath=" + os.devnull,
+           "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
+           "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false", "-c", "submodule.recurse=false"]
+    result = subprocess.run([*cmd, *args], input=data, capture_output=True, env=env, timeout=60)
+    if missing and result.returncode == 1 and not result.stderr:
+        return None
+    if result.returncode:
+        raise ValueError("Git operation failed or conflicted, inspect the local worktree")
+    return result.stdout
+
+
+def _oid(value):
+    if not isinstance(value, str) or not _OID.fullmatch(value):
+        raise ValueError("expected a full Git object ID")
+    return value
+
+
+def _id_at(directory, *args):
+    return _oid(_git(directory, *args).strip().decode("ascii"))
+
+
+def _plain(path):
+    """Refuse path redirection, including Windows junctions."""
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise ValueError("unsafe worktree location")
+    for entry in (*reversed(path.parents), path):
+        if entry.is_symlink() or entry.is_junction():
+            raise ValueError("linked filesystem paths are unsupported")
+    return path
+
+
+@_safe
+def base(repo: Path) -> str:
+    root = _plain(repo)
+    if _git(root, "config", "--name-only", "--get-regexp",
+            r"^(filter\..*\.(smudge|clean|process)|merge\..*\.driver)$", missing=True):
+        raise ValueError("external Git filters or merge drivers are unsupported")
+    return sources.git_candidate(root)
+
+
+def _source(repo, revision):
+    root = _plain(repo)
+    if _oid(revision) != base(root):
+        raise ValueError("source revision has changed")
+    return root
+
+
+@_safe
+def confirm_descendant(repo: Path, ancestor: str, revision: str) -> str:
+    """Prove ancestry of a fresh candidate before accepting new evidence for a dependency."""
+    root = _plain(repo)
+    _git(root, "merge-base", "--is-ancestor", _oid(ancestor), _oid(revision))
+    _source(root, revision)
+    return ancestor
+
+
+def _linked(root, target, revision):
+    """Check both directions of the linked worktree's administrative record."""
+    target = _plain(target)
+    pointer = _plain(target / ".git")
+    if not pointer.is_file() or pointer.stat().st_size > 32768:
+        raise ValueError("expected a linked worktree")
+    link = pointer.read_text(encoding="utf-8").rstrip("\r\n")
+    if not link.startswith("gitdir: "):
+        raise ValueError("invalid worktree metadata")
+    admin = _plain(target / link[8:])
+    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n")
+    if admin.parent != Path(common.decode("utf-8")) / "worktrees":
+        raise ValueError("worktree belongs to another repository")
+    back = _plain(admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+    if _plain(admin / back) != pointer:
+        raise ValueError("worktree back-pointer mismatch")
+    actual = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                  "--show-toplevel", "HEAD^{commit}").decode("utf-8").splitlines()
+    if (len(actual) != 3 or Path(actual[0]) != Path(common.decode("utf-8"))
+            or Path(actual[1]) != target or actual[2] != revision
+            or _git(target, "symbolic-ref", "--quiet", "HEAD", missing=True) is not None):
+        raise ValueError("expected the original detached worktree and revision")
+
+
+def _manifest(root, tree=None):
+    """Compare exact modes, paths and objects, including special index flags."""
+    output = (_git(root, "ls-tree", "-r", "-z", tree, "--") if tree else
+              _git(root, "ls-files", "-v", "--stage", "-z"))
+    files = {}
+    for row in output.split(b"\0"):
+        if not row:
+            continue
+        meta, name = row.split(b"\t", 1)
+        if tree:
+            mode, _, oid = meta.split()
+        else:
+            tag, mode, oid, stage = meta.split()
+            if (tag, stage) != (b"H", b"0"):
+                raise ValueError("unsupported index flags or unresolved conflicts")
+        if mode not in (b"100644", b"100755"):
+            raise ValueError("symlinks and gitlinks are unsupported")
+        files[name.decode("utf-8")] = (mode, oid)
+    return files
+
+
+def _files(target):
+    # Include ignored paths and embedded repositories which status can omit.
+    stack = [target]
+    while stack:
+        for path in stack.pop().iterdir():
+            if path == target / ".git":
+                continue
+            info = path.lstat()
+            if (stat.S_ISLNK(info.st_mode) or path.name.casefold() == ".git"
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("unsafe worktree entry")
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                yield path.relative_to(target).as_posix()
+            else:
+                raise ValueError("expected regular, unlinked files")
+
+
+def _changes(before, after):
+    return {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+
+
+@_safe
+def create(repo: Path, target: Path, revision: str) -> None:
+    root, target = _plain(repo), _plain(target)
+    if target.is_relative_to(root) or os.path.lexists(target):
+        raise ValueError("expected a new worktree outside the source checkout")
+    _source(root, revision)
+    _manifest(root, revision)
+    target.mkdir(parents=True, exist_ok=False)
+    _git(root, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
+    _linked(root, target, revision)
+    if base(target) != revision:
+        raise ValueError("worktree checkout did not match the source")
+
+
+def _commit(root, target, revision, before, allowed, message):
+    tree = _id_at(target, "write-tree")
+    changed = _changes(before, _manifest(target, tree))
+    if not changed or not changed <= allowed:
+        raise ValueError("empty or out-of-scope change")
+    commit = _id_at(target, "commit-tree", tree, "-p", revision, "-m", message)
+    _linked(root, target, revision)
+    _git(target, "update-ref", "--no-deref", "HEAD", commit, revision)
+    if base(target) != commit or base(root) != revision:
+        raise ValueError("candidate or source changed during commit")
+    return {"commit": commit, "files": sorted(changed)}
+
+
+@_safe
+def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
+    allowed = set(validate_paths(paths))
+    root, target = _source(repo, revision), _plain(target)
+    _linked(root, target, revision)
+    before = _manifest(root, revision)
+    if _manifest(target) != before:
+        raise ValueError("worker changed the Git index")
+    changed = set(_files(target)) ^ before.keys()
+    diff = _git(target, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                "--name-only", "-z", revision, "--")
+    changed.update(name.decode("utf-8") for name in diff.split(b"\0") if name)
+    if not changed or not changed <= allowed:
+        raise ValueError("empty or out-of-scope worker result")
+    payload = b"".join(name.encode("utf-8") + b"\0" for name in sorted(changed))
+    _git(target, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=payload)
+    return _commit(root, target, revision, before, changed, "AutShift worker snapshot")
+
+
+def _direct_child(root, revision, commit):
+    parents = _git(root, "rev-list", "--parents", "--max-count=1", _oid(commit), "--")
+    if parents.split() != [commit.encode(), revision.encode()]:
+        raise ValueError("candidate must have only the expected base parent")
+
+
+@_safe
+def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> str:
+    if not isinstance(commits, list) or not commits or len({_oid(c) for c in commits}) != len(commits):
+        raise ValueError("expected distinct worker commits")
+    root, target = _source(repo, revision), _plain(target)
+    before, allowed = _manifest(root, revision), set()
+    for commit in commits:
+        _direct_child(root, revision, commit)
+        changed = _changes(before, _manifest(root, commit))
+        allowed.update(validate_paths(sorted(changed)))
+    create(root, target, revision)
+    for commit in commits:
+        _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", commit)
+    return _commit(root, target, revision, before, allowed, "AutShift integrated candidate")["commit"]
+
+
+def _ref(branch):
+    if not isinstance(branch, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", branch):
+        raise ValueError("invalid AutShift branch name")
+    return "refs/heads/autshift/" + branch
+
+
+@_safe
+def branch_head(repo: Path, branch: str) -> str | None:
+    root, ref = _plain(repo), _ref(branch)
+    if _git(root, "symbolic-ref", "--quiet", ref, missing=True) is not None:
+        raise ValueError("symbolic branch references are unsupported")
+    value = _git(root, "rev-parse", "--quiet", "--verify", ref + "^{commit}", missing=True)
+    return None if value is None else _oid(value.strip().decode("ascii"))
+
+
+@_safe
+def publish(repo: Path, target: Path, revision: str, commit: str, branch: str) -> str:
+    ref = _ref(branch)
+    root = _source(repo, revision)
+    _linked(root, target, _oid(commit))
+    _direct_child(root, revision, commit)
+    if base(target) != commit or branch_head(root, branch) is not None:
+        raise ValueError("candidate changed or branch already exists")
+    # Git accepts worktrees/<id>/HEAD for reads but not as a transaction ref.
+    # Recheck the detached candidate, then verify the source HEAD and create a
+    # missing branch together. The checked-out files themselves are not locked.
+    _linked(root, target, commit)
+    commands = f"verify HEAD\0{revision}\0option no-deref\0create {ref}\0{commit}\0"
+    _git(root, "update-ref", "--stdin", "-z", data=commands.encode("utf-8"))
+    return ref

@@ -1,0 +1,10 @@
+In the trusted AutShift project fix verify.read_json: Python json.loads accepts 1e9999 and -1e9999 and converts them to infinities.
+Use a parse_float helper with math.isfinite so overflow is rejected as InvalidInput with a constant error message.
+Preserve regular finite floats, the int path, the duplicate key guard and the public API.
+Only edit skills/autshift/scripts/verify.py and tests/test_verify.py.
+Add focused unittest regression coverage that calls read_json directly using tempfile and runpy.run_path if useful, for both signs of overflow, a nested invalid value and finite floats plus integers.
+Do not remove or relax existing tests.
+No external dependencies.
+Read only the two named files.
+No tests or Git commands are needed from you.
+Respond in Russian in two sentences.

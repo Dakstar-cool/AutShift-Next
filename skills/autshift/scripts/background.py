@@ -43,27 +43,32 @@ def _path(value, *, directory=False, name=None):
     return str(path)
 
 
-def _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token):
+def _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
     if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
         raise ValueError("expected a lowercase hexadecimal dispatcher token")
+    if type(jobs) is not int or not 1 <= jobs <= 8 or type(allow_edits) is not bool:
+        raise ValueError("invalid slot count or edit permission")
+    extra = ["--jobs", str(jobs)] if jobs != 1 else []
+    if allow_edits:
+        extra.append("--allow-edits")
     script = Path(__file__).resolve().with_name("dispatcher.py")
     return subprocess.list2cmdline([
         _path(sys.executable), "-I", "-B", _path(str(script)),
         "--db", _path(db), "serve", "--codex", _path(codex, name="codex.exe"),
         "--cwd", _path(cwd, directory=True), "--cpu-percent", str(cpu_percent),
         "--memory-mib", str(memory_mib), "--timeout", str(timeout),
-        "--idle", str(idle), "--token", token,
+        "--idle", str(idle), "--token", token, *extra,
     ])
 
 
-def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token):
+def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False):
     """Wait only for WSH to load the one-use script, never for dispatcher readiness."""
     if os.name != "nt":
         raise OSError("background dispatch requires Windows")
-    command = _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token)
+    command = _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs, allow_edits)
     host = _wscript()
     root = _path(tempfile.gettempdir(), directory=True)
     with tempfile.TemporaryDirectory(prefix="autshift-", dir=root) as folder:

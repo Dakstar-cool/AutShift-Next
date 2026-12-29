@@ -66,6 +66,23 @@ def _same_dir(expected, actual):
         return False
 
 
+def _write_policy(root):
+    return {"type": "workspaceWrite", "writableRoots": [str(root)], "networkAccess": False,
+            "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+
+
+def _permitted(policy, root, writable):
+    if not isinstance(policy, dict) or policy.get("networkAccess") is not False:
+        return False
+    if not writable:
+        return policy.get("type") == "readOnly"
+    # App Server reports additional roots. The working directory is implicit.
+    roots = policy.get("writableRoots")
+    return (policy.keys() == _write_policy(root).keys() and policy["type"] == "workspaceWrite"
+            and policy["excludeTmpdirEnvVar"] is True and policy["excludeSlashTmp"] is True
+            and isinstance(roots, list) and (not roots or len(roots) == 1 and _same_dir(root, roots[0])))
+
+
 def _object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -150,6 +167,7 @@ class Client:
         self._serial = 0
         self._chatgpt = False
         self._dirs = {}
+        self._writers = {}
         self._notes = deque(maxlen=32)
         threading.Thread(target=_reader, args=(proc.stdout, self._inbox, self._overflow), daemon=True).start()
         end = time.monotonic() + self.timeout
@@ -265,11 +283,14 @@ class Client:
                 break
         raise RuntimeError("no matching visible model in the Codex catalog")
 
-    def open(self, cwd, thread=None, *, model=None):
+    def open(self, cwd, thread=None, *, model=None, writable=False):
+        if type(writable) is not bool or (writable and thread is not None):
+            raise ValueError("workspace writes require a new worker thread")
         try:
             root = Path(cwd).resolve(strict=True)
             if not root.is_dir():
                 raise ValueError("invalid directory")
+            identity = root.stat() if writable else None
         except (TypeError, OSError, RuntimeError, ValueError):
             raise ValueError("invalid worker directory") from None
         if not self._chatgpt:
@@ -280,6 +301,12 @@ class Client:
                        "features": {"plugins": False, "apps": False, "multi_agent": False,
                                     "request_permissions_tool": False}},
         }
+        if writable:
+            params["sandbox"] = "workspace-write"
+            params["config"]["sandbox_workspace_write"] = {
+                "writable_roots": [], "network_access": False,
+                "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True,
+            }
         if model is not None:
             params["model"] = _id(model)
         if thread is None:
@@ -298,20 +325,35 @@ class Client:
             raise RuntimeError("unexpected worker model")
         if result.get("modelProvider") != "openai" or info.get("modelProvider") != "openai":
             raise RuntimeError("unexpected worker model provider")
-        if (not isinstance(policy, dict) or policy.get("type") != "readOnly"
-                or policy.get("networkAccess") is not False or result.get("approvalPolicy") != "never"
+        if (not _permitted(policy, root, writable) or result.get("approvalPolicy") != "never"
                 or result.get("approvalsReviewer", "user") != "user" or info.get("ephemeral")):
             raise RuntimeError("Codex did not confirm the requested worker restrictions")
         key = _id(info.get("id"))
+        if writable:
+            if key in self._dirs or info.get("turns") or info.get("forkedFromId") or info.get("parentThreadId"):
+                raise RuntimeError("Codex did not provide a fresh worker thread")
+            self._writers[key] = identity
+        else:
+            self._writers.pop(key, None)
         self._dirs[key] = root
         return key
 
     def start(self, thread, prompt):
         if _id(thread) not in self._dirs:
             raise ValueError("open the worker thread before starting a turn")
+        root = self._dirs[thread]
+        writable = thread in self._writers
+        if writable:
+            try:
+                # Refuse a new directory installed in place of the approved checkout.
+                if not os.path.samestat(root.stat(), self._writers[thread]):
+                    raise RuntimeError("worker directory changed before launch")
+            except OSError:
+                raise RuntimeError("worker directory unavailable before launch") from None
         result = self._rpc("turn/start", {
-            "threadId": thread, "input": _input(prompt), "cwd": str(self._dirs[thread]),
-            "sandboxPolicy": _READ_ONLY, "approvalPolicy": "never", "approvalsReviewer": "user",
+            "threadId": thread, "input": _input(prompt), "cwd": str(root),
+            "sandboxPolicy": _write_policy(root) if writable else _READ_ONLY,
+            "approvalPolicy": "never", "approvalsReviewer": "user",
         })
         turn = result.get("turn")
         if not isinstance(turn, dict) or result.get("threadId", thread) != thread:

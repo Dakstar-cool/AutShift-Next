@@ -16,6 +16,7 @@ import verify
 APPLICATION_ID = 0x41534846  # ASHF
 SCHEMA = 1
 DISPATCH_SCHEMA = 2  # Opt in on first queue use. Older clients must not race a worker.
+TEAM_SCHEMA = 3  # Parallel slots, worktree assignments and integration receipts.
 DDL = (
     "CREATE TABLE plans (version INTEGER PRIMARY KEY, body TEXT NOT NULL)",
     """CREATE TABLE attempts (
@@ -70,7 +71,8 @@ def session(path: Path, *, initialize=False, readonly=False):
             db.execute(f"PRAGMA application_id={APPLICATION_ID}")
             db.execute(f"PRAGMA user_version={SCHEMA}")
         elif (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-              or db.execute("PRAGMA user_version").fetchone()[0] not in (SCHEMA, DISPATCH_SCHEMA)):
+              or db.execute("PRAGMA user_version").fetchone()[0] not in
+              (SCHEMA, DISPATCH_SCHEMA, TEAM_SCHEMA)):
             raise ValueError("unknown ledger or unsupported schema version")
         yield Ledger(db)
         db.commit()
@@ -234,12 +236,20 @@ class Ledger:
         return self.assign(task, owner, attempt)
 
     def check_manual(self, attempt):
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == DISPATCH_SCHEMA:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= DISPATCH_SCHEMA:
             if self.db.execute(
                 """SELECT 1 FROM dispatch_jobs WHERE attempt=? AND
                    state IN ('queued','starting','running','uncertain')""", (attempt,)
             ).fetchone():
                 raise Conflict("dispatcher owns this attempt; interrupt or recover it first")
+            edit = self.edit(attempt)
+            if edit and edit["stage"] == "integrating":
+                raise Conflict("finish or reconcile the integration first")
+
+    def edit(self, attempt):
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == TEAM_SCHEMA:
+            return self.db.execute("SELECT * FROM edits WHERE attempt=?", (attempt,)).fetchone()
+        return None
 
     def start(self, attempt, thread=None, turn=None, *, dispatched=False):
         if not dispatched:
@@ -251,7 +261,7 @@ class Ledger:
             verify.identifier(thread, "thread")
             verify.identifier(turn, "turn")
             if (not dispatched
-                    and self.db.execute("PRAGMA user_version").fetchone()[0] == DISPATCH_SCHEMA
+                    and self.db.execute("PRAGMA user_version").fetchone()[0] >= DISPATCH_SCHEMA
                     and self.db.execute("SELECT 1 FROM dispatch_jobs WHERE thread=?", (thread,)).fetchone()):
                 raise Conflict("chat belongs to the dispatcher")
         if row["state"] == "running" and (thread, turn) == (row["thread"], row["turn"]):
@@ -301,8 +311,23 @@ class Ledger:
         self.stop(previous)
         return self.assign(row["task"], owner, attempt, previous)
 
-    def accept(self, attempt, candidate, report, evidence, after_check=0):
+    def integration_commit(self, attempt):
+        edit = self.edit(attempt)
+        if edit:
+            receipt = self.db.execute(
+                "SELECT candidate,checks FROM integrations WHERE branch=? AND stage='integrated'",
+                (edit["integration"],)).fetchone()
+            if (edit["stage"] != "integrated" or not receipt or not receipt["candidate"]
+                    or not receipt["checks"] or not json.loads(receipt["checks"])["passed"]):
+                raise Conflict("integrate and retest this edit before acceptance")
+            return receipt["candidate"]
+        return None
+
+    def accept(self, attempt, candidate, report, evidence, after_check=0, *, proven_ancestor=None):
         row = self.current(attempt)
+        integrated = self.integration_commit(attempt)
+        if integrated and integrated != candidate and integrated != proven_ancestor:
+            raise Conflict("accept the integration commit or verify a descendant with --git")
         if row["state"] not in ("review", "verified") or row["outcome"] != "completed":
             raise Conflict("only completed work can be verified")
         self.check_dependencies(row["task"], candidate)
