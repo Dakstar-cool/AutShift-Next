@@ -84,6 +84,22 @@ def submit(store, args, prompt, revision):
                       "tests": tests, "phase": phase}
 
 
+def edit_prompt(edit, text, compact=False):
+    """Render the exact instructions used for a worker, without touching its worktree."""
+    if compact:
+        return (
+            "Work only in this isolated Git worktree. Edit only " + edit["paths"] +
+            " on disk. No commit, staging, Git metadata changes, other worktrees, installs, "
+            "network or tests. The coordinator will run " + edit["tests"] +
+            " afterward. Briefly report changes and blockers.\n\n" + text)
+    return (
+        "Work only in this isolated Git worktree. Modify only these exact relative files: "
+        + edit["paths"] + ". Make the requested changes on disk. Do not commit, stage, "
+        "use other worktrees, modify Git metadata, install dependencies, access the network, "
+        "or run tests. After this turn the coordinator runs the approved tests separately: "
+        + edit["tests"] + ". Briefly report what changed and any blockers.\n\n" + text)
+
+
 def prepare(args, work):
     edit = work["edit"]
     target = Path(edit["worktree"])
@@ -94,13 +110,7 @@ def prepare(args, work):
         worktrees.create(args.cwd, target, edit["revision"])
     with ledger.session(args.db) as store:
         store.log("worktree_ready", work["attempt"], revision=edit["revision"])
-    prompt = (
-        "Work only in this isolated Git worktree. Modify only these exact relative files: "
-        + edit["paths"] + ". Make the requested changes on disk. Do not commit, stage, "
-        "use other worktrees, modify Git metadata, install dependencies, access the network, "
-        "or run tests. After this turn the coordinator runs the approved tests separately: "
-        + edit["tests"] + ". Briefly report what changed and any blockers.\n\n" + work["prompt"])
-    return target, prompt
+    return target, edit_prompt(edit, work["prompt"], compact=work.get("compact", False))
 
 
 def check(args, work, result):

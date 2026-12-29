@@ -4,6 +4,8 @@ This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for ap
 
 [Adaptive dispatch](adaptive.md) adds live capacity checks, priority overrides, pause and resume. It requires `psutil` and upgrades even a single-slot ledger to schema 3. Default FIFO dispatch works without `psutil`. The [duration forecast](recovery.md#read-a-duration-forecast) uses timing history from adaptive runs.
 
+See [execution and context](execution.md) for `--execution auto` on a single independent task, `--reuse-process` for consecutive fresh reviews and optional source excerpts on submission. Process reuse opens a new chat for each task. To continue a specific chat, use `--resume-from` instead.
+
 ## Before the first job
 
 - Use Python 3.12+ with SQLite and a trusted Codex CLI with App Server support. The PowerShell example uses Windows 10+ and native `codex.exe`. On Linux and macOS, provide the absolute path to the installed executable `codex` or `codex.js` outside the checkout.
@@ -44,7 +46,7 @@ uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt a1
 
 Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW` and rejects paths containing percent signs. POSIX uses a new session. A response of `state=started` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
 
-For a [finite batch](recovery.md#finish-a-finite-batch), add `--drain` to either command. The dispatcher exits immediately on an empty queue. Paused and deferred jobs still count as work and remain subject to `--idle`. A fast `start --drain` can return `state=stopped` with `exit_reason` set to `empty`, `idle` or `shutdown`. You can submit new jobs after exit.
+For a [finite batch](recovery.md#finish-a-finite-batch), add `--drain` to either command. The dispatcher exits immediately on an empty queue. Paused and deferred jobs still count as work and remain subject to `--idle`. A fast `start --drain` can return `state=stopped` with `exit_reason` set to `empty`, `idle`, `shutdown` or, for forced direct execution with new arrivals, `pending`. You can submit new jobs after exit.
 
 ## Linux and macOS
 

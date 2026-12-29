@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 import json
 import os
@@ -21,7 +21,9 @@ import dispatch_queue as queue
 import edit_jobs
 import ledger
 import operations
+import routing
 import test_runner
+import worker_reuse
 import worktrees
 
 
@@ -69,6 +71,12 @@ def cli():
         cmd.add_argument("--plan", type=int, required=True)
         cmd.add_argument("--task", required=True)
         cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
+        cmd.add_argument("--context-file", action="append", metavar="PATH", help="attach approved UTF-8 source")
+        cmd.add_argument("--context-lines", action="append", metavar="PATH:START-END",
+                         help="select exact lines, 1-based inclusive, repeatable")
+        cmd.add_argument("--context-symbol", action="append", metavar="PATH:SYMBOL",
+                         help="select a Python definition, repeatable")
+    edit.add_argument("--compact", action="store_true", help="shorten the standard edit instructions")
     submit.add_argument("--candidate", help="confirmed build for prerequisites")
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
     edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
@@ -94,6 +102,10 @@ def cli():
                             help="absolute path to installed codex.exe, codex or codex.js")
         limits(worker)
         worker.add_argument("--jobs", type=int, default=1, help="1..8 concurrent slots")
+        worker.add_argument("--execution", choices=routing.MODES, default="orchestrated",
+                            help="auto runs one independent --drain task synchronously")
+        worker.add_argument("--reuse-process", action="store_true",
+                            help="share a server across fresh read-only chats in a single slot")
         worker.add_argument("--adaptive", action="store_true", help="schedule operations using live capacity")
         worker.add_argument("--reserve-mib", type=int, help="host memory margin in adaptive mode (default 1024)")
         worker.add_argument("--check-jobs", type=int, help="concurrent check batches in adaptive mode (default 1)")
@@ -134,8 +146,8 @@ def prompt_file(path):
         raw = stream.read(65537)
     if len(raw) > 65536:
         raise ValueError("prompt exceeds 64 KiB")
-    prompt = raw.decode("utf-8-sig").strip()
-    if not prompt or "\0" in prompt:
+    prompt = raw.decode("utf-8-sig")
+    if not prompt.strip() or "\0" in prompt:
         raise ValueError("expected nonempty text without NUL")
     return prompt
 
@@ -183,6 +195,10 @@ def check_limits(args):
 def check_worker(args):
     import background
     check_limits(args)
+    if getattr(args, "reuse_process", False) and (args.jobs != 1 or quota_options(args)):
+        raise ValueError("--reuse-process requires --jobs 1 without --cgroup-root")
+    if getattr(args, "execution", None) == "direct" and not args.drain:
+        raise ValueError("--execution direct requires --drain")
     if getattr(args, "adaptive", False):
         if getattr(args, "check_jobs", None) is None:
             args.check_jobs = 1
@@ -227,6 +243,8 @@ def worker(args):
             client.require_chatgpt()
             enabled = client.enabled_servers(args.cwd)
             if not enabled:
+                proc.autshift_key = uuid.uuid4().hex
+                proc.autshift_starts = 1 + int(retry)
                 yield proc, client
                 return
             if retry or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", key) for key in enabled):
@@ -242,6 +260,10 @@ def execute(args, work):
     attempt = work["attempt"]
     stage = "bootstrap"
     try:
+        shared = getattr(args, "_workers", None)
+        reusable = shared is not None and not (work.get("edit") or work.get("thread") or work.get("checks_only"))
+        if shared is not None and not reusable:
+            shared.discard()
         if work.get("checks_only"):
             stage = "checks"
             return edit_jobs.run_saved(args, work)
@@ -251,12 +273,16 @@ def execute(args, work):
             stage = "worktree"
             launch_args.cwd, prompt = edit_jobs.prepare(args, work)
             stage = "bootstrap"
-        with worker(launch_args) as (proc, client):
+        with (nullcontext(shared) if shared else worker_reuse.Workers(worker)) as workers, \
+                workers.acquire(launch_args, reusable=reusable) as lease:
+            proc, client = lease.proc, lease.client
             stage = "model"
             model = client.catalog_model(work["model"])
             stage = "thread"
             thread = client.open(str(launch_args.cwd), work["thread"], model=model,
                                  writable=bool(work.get("edit")))
+            if not work.get("edit") and not work["thread"]:
+                client.require_fresh(thread)
             if work["thread"]:
                 history = client.read(thread)
                 turns = history["turns"]
@@ -266,6 +292,8 @@ def execute(args, work):
             with ledger.session(args.db) as store:
                 if not queue.opened(store, attempt, thread, proc.limits, model):
                     return
+                decision = getattr(args, "_decision", dict(route="orchestrated", reason="explicit"))
+                routing.record(store, attempt, decision, lease, prompt, work)
             stage = "start"
             measure = getattr(args, "usage", False) and not work["thread"]
             turn = client.start(thread, prompt, **({"collect_usage": True} if measure else {}))
@@ -288,11 +316,11 @@ def execute(args, work):
                                             ON CONFLICT(attempt) DO UPDATE SET usage=excluded.usage""",
                                          (attempt, ledger.encode(usage)))
             stage = "close"
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass  # The process host cleans up its job or group on scope exit.
+            if reusable:
+                with ledger.session(args.db, readonly=True) as store:
+                    clean = queue.job(store, attempt)["delivery"] is None and not queue.service(store)["shutdown"]
+                if clean:
+                    lease.complete(thread, turn, result)
         stage = "checks"
         outcome = edit_jobs.check(args, work, result) if work.get("edit") else None
         if outcome and outcome["stage"] == "waiting":
@@ -303,6 +331,10 @@ def execute(args, work):
                          result.get("error"))
             if outcome:
                 edit_jobs.record(store, attempt, outcome)
+            # A late steer may have arrived while the client released the chat.
+            retire = reusable and queue.job(store, attempt)["delivery"] is not None
+        if retire:
+            shared.discard()
     except (Exception, KeyboardInterrupt) as exc:
         # Never put server errors, private paths or prompts in the shared history.
         error = f"{stage}/{type(exc).__name__}"
@@ -373,6 +405,8 @@ def dispatch_loop(args, token):
             elif (remaining := deadline - time.monotonic()) <= 0:
                 return "idle"
             else:
+                if getattr(args, "_workers", None) is not None:
+                    args._workers.discard()
                 time.sleep(min(0.35, remaining))
 
 
@@ -382,7 +416,25 @@ def prepare_queue(store, args):
         edit_jobs.enable(store)
 
 
+def _dispatch(args, token, single):
+    if single is not None:
+        execute(args, single)
+        with ledger.session(args.db, readonly=True) as store:
+            if queue.service(store)["shutdown"]:
+                return "shutdown"
+            if not queue.outstanding(store):
+                return "empty"
+        if args.execution == "direct":
+            return "pending"
+        args._decision = dict(route="orchestrated", reason="new_arrivals")
+    if getattr(args, "reuse_process", False):
+        with worker_reuse.Workers(worker) as args._workers:
+            return dispatch_loop(args, token)
+    return dispatch_loop(args, token)
+
+
 def serve(args):
+    args = copy(args)
     token = args.token or uuid.uuid4().hex
     with queue.exclusive(args.db):
         with ledger.session(args.db) as store:
@@ -390,9 +442,16 @@ def serve(args):
             if not args.token:
                 queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
             queue.begin(store, token)
+            args._decision = routing.choose(store, args)
+            single = None
+            if args._decision["route"] == "direct":
+                single = queue.take(store, token, args.cpu_percent, args.memory_mib,
+                                    allow_edits=getattr(args, "allow_edits", False), **quota_options(args))
+                if not isinstance(single, dict):
+                    raise ledger.Conflict("task no longer ready for direct execution")
         reason = "error"
         try:
-            reason = dispatch_loop(args, token)
+            reason = _dispatch(args, token, single)
         except ledger.Conflict as exc:
             with ledger.session(args.db) as store:
                 store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
@@ -401,7 +460,12 @@ def serve(args):
             with ledger.session(args.db) as store:
                 store.db.execute("UPDATE dispatcher SET pid=NULL WHERE token=?", (token,))
                 store.log("dispatcher_exit", reason=reason)
-    return {"state": "stopped"} | ({"exit_reason": reason} if getattr(args, "drain", False) else {})
+    response = {"state": "stopped"}
+    if getattr(args, "drain", False):
+        response["exit_reason"] = reason
+    if getattr(args, "execution", "orchestrated") != "orchestrated":
+        response["execution"] = args._decision
+    return response
 
 
 def launch(args):
@@ -410,12 +474,17 @@ def launch(args):
     with queue.exclusive(args.db), ledger.session(args.db) as store:
         prepare_queue(store, args)
         queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
+        if getattr(args, "execution", None) == "direct":
+            routing.choose(store, args)
         after = store.db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
                              args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
                              args.jobs, args.allow_edits, portable=getattr(args, "portable", False),
                              **quota_options(args),
-                             **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib", "drain")
+                             **({"execution": args.execution} if getattr(args, "execution", "orchestrated")
+                                != "orchestrated" else {}),
+                             **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib",
+                                                             "drain", "reuse_process")
                                 if getattr(args, k, None)})
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -496,14 +565,27 @@ def run(args):
                 raise ValueError("--repair-file requires --max-repairs 1..3")
             args.repair_brief = prompt_file(args.repair_file)
         revision = worktrees.base(args.cwd)
+    context = None
+    if action in ("submit", "submit-edit"):
+        selections = {kind: getattr(args, "context_" + option, None)
+                      for kind, option in (("files", "file"), ("lines", "lines"), ("symbols", "symbol"))}
+        if any(selections.values()):
+            import brief_context
+            if action == "submit-edit" and not getattr(args, "repair_file", None):
+                args.repair_brief = prompt  # Old excerpts may contradict a newer repair snapshot.
+            prompt, context = brief_context.prepare(args.cwd, prompt, **selections)
     with ledger.session(args.db, readonly=action == "result") as store:
-        if action == "submit-edit":
+        if action in ("submit", "submit-edit"):
             queue.setup(store, args.cwd)
-            return edit_jobs.submit(store, args, prompt, revision)
-        if action == "submit":
-            queue.setup(store, args.cwd)
-            return queue.submit(store, args.task, args.plan, args.attempt, args.candidate,
-                                prompt, args.resume_from, args.model)
+            if action == "submit-edit":
+                result = edit_jobs.submit(store, args, prompt, revision)
+            else:
+                result = queue.submit(store, args.task, args.plan, args.attempt, args.candidate,
+                                      prompt, args.resume_from, args.model)
+            routing.configure(store, args.attempt, getattr(args, "compact", False), context)
+            if context:
+                result["context"] = context
+            return result
         if action == "result":
             return queue.show(store, args.attempt)
         if action in ("pause", "resume", "priority"):

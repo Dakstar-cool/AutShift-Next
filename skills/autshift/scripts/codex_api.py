@@ -6,6 +6,7 @@ leaves the outcome uncertain. Reconcile it before issuing another command.
 """
 
 from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,10 @@ _DENY = {
 
 class _Rejected(RuntimeError):
     """A matching RPC error. Server text may contain secrets."""
+
+
+class _MethodUnavailable(_Rejected):
+    """The peer explicitly rejected an unknown RPC method."""
 
 
 def _seconds(value):
@@ -184,9 +189,13 @@ class Client:
         self._overflow = threading.Event()
         self._serial = 0
         self._chatgpt = False
+        self._profile = None
         self._dirs = {}
         self._writers = {}
         self._fresh = set()
+        self._review = None
+        self._review_directory = None
+        self._retired = set()
         self._pending_usage = None
         self._usage = None
         self._notes = deque(maxlen=32)
@@ -251,6 +260,13 @@ class Client:
         params = msg.get("params")
         if isinstance(params, dict):
             thread = params.get("threadId")
+            if isinstance(thread, str) and thread in self._retired:
+                # Late payloads must not displace a new turn's bounded event history.
+                status = params.get("status")
+                if method == "turn/started" or (method == "thread/status/changed"
+                        and isinstance(status, dict) and status.get("type") == "active"):
+                    raise RuntimeError("retired review became active")
+                return None
             if method == "turn/completed" and isinstance(params.get("turn"), dict):
                 turn = params["turn"]
                 self._notes.append((thread, turn.get("id"), turn, ""))
@@ -281,6 +297,8 @@ class Client:
             if type(msg.get("id")) is not int or msg["id"] != self._serial:
                 raise RuntimeError("unexpected Codex response identifier")
             if "error" in msg:
+                if isinstance(msg["error"], dict) and msg["error"].get("code") == -32601:
+                    raise _MethodUnavailable("Codex RPC unavailable")
                 raise _Rejected(f"Codex rejected {method}")
             if not isinstance(msg.get("result"), dict):
                 raise RuntimeError("invalid Codex response")
@@ -291,6 +309,13 @@ class Client:
         account = self._rpc("account/read", {"refreshToken": False}).get("account")
         if not isinstance(account, dict) or account.get("type") != "chatgpt":
             raise RuntimeError("a signed-in ChatGPT account is required")
+        # Compare only within this client. Never persist or log account fields.
+        email = account.get("email")
+        profile = (hashlib.sha256(json.dumps(account, sort_keys=True).encode()).digest()
+                   if isinstance(email, str) and email.strip() else None)
+        if self._review_directory is not None and (profile is None or profile != self._profile):
+            raise RuntimeError("cannot confirm the same Codex profile")
+        self._profile = profile
         self._chatgpt = True
 
     def enabled_servers(self, cwd):
@@ -361,7 +386,8 @@ class Client:
             raise RuntimeError("Codex did not confirm the requested worker restrictions")
         key = _id(info.get("id"))
         if writable:
-            if key in self._dirs or info.get("turns") or info.get("forkedFromId") or info.get("parentThreadId"):
+            if (key in self._dirs or info.get("turns") != []
+                    or info.get("forkedFromId") or info.get("parentThreadId")):
                 raise RuntimeError("Codex did not provide a fresh worker thread")
             self._writers[key] = identity
         else:
@@ -374,18 +400,68 @@ class Client:
         self._dirs[key] = root
         return key
 
+    def require_fresh(self, thread):
+        """Check the thread/start receipt before binding any fresh read-only chat."""
+        if _id(thread) not in self._fresh or thread in self._writers or self._review is not None:
+            raise RuntimeError("expected an unused, independent read-only thread")
+        try:
+            identity = self._dirs[thread].stat()
+        except OSError:
+            raise RuntimeError("review directory unavailable") from None
+        if self._review_directory is not None and not os.path.samestat(identity, self._review_directory):
+            raise RuntimeError("review directory changed")
+        self._review_directory = identity
+        self._review = thread
+
+    def release_review(self, thread, turn):
+        """Require one finished turn. Never archive or resume the worker's chat."""
+        if _id(thread) != self._review or thread in self._fresh:
+            raise RuntimeError("expected a used read-only thread")
+        if self._profile is None:
+            raise RuntimeError("cannot identify this Codex profile for reuse")
+        end = time.monotonic() + min(self.timeout, 5)
+        info = self.read(thread, _end=end)
+        turns = info["turns"]
+        if (info["status"].get("type") != "idle" or info.get("modelProvider") != "openai"
+                or info.get("forkedFromId") or info.get("parentThreadId") or info.get("ephemeral")
+                or len(turns) != 1 or not isinstance(turns[0], dict)
+                or turns[0].get("id") != _id(turn) or turns[0].get("status") != "completed"
+                or turns[0].get("error") is not None):
+            raise RuntimeError("unconfirmed Codex review completion")
+        items = turns[0].get("items")
+        if not isinstance(items, list) or any(
+                not isinstance(item, dict) or item.get("status") == "inProgress" for item in items):
+            raise RuntimeError("unconfirmed Codex review item")
+        try:
+            reply = self._rpc("thread/unsubscribe", {"threadId": thread}, end)
+        except _MethodUnavailable:
+            # A fresh thread ID and the confirmed idle history provide isolation.
+            pass
+        else:
+            if reply.get("status") not in ("unsubscribed", "notSubscribed", "notLoaded"):
+                raise RuntimeError("unexpected unsubscribe response")
+        # Keep _dirs for duplicate ID detection, discard private event payloads.
+        self._retired.add(thread)
+        self._review = None
+        self._chatgpt = False
+        self._notes.clear()
+        self._usage = None
+
     def start(self, thread, prompt, *, collect_usage=False):
         """Optionally measure the first turn of a new thread opened by this client."""
         if _id(thread) not in self._dirs:
             raise ValueError("open the worker thread before starting a turn")
+        if self._review_directory is not None and (thread != self._review or thread not in self._fresh):
+            raise RuntimeError("expected an approved fresh review")
         if type(collect_usage) is not bool or (collect_usage and thread not in self._fresh):
             raise ValueError("token collection requires the first turn of a fresh thread")
         root = self._dirs[thread]
         writable = thread in self._writers
-        if writable:
+        if writable or self._review_directory is not None:
             try:
                 # Refuse a new directory installed in place of the approved checkout.
-                if not os.path.samestat(root.stat(), self._writers[thread]):
+                identity = self._writers[thread] if writable else self._review_directory
+                if not os.path.samestat(root.stat(), identity):
                     raise RuntimeError("worker directory changed before launch")
             except OSError:
                 raise RuntimeError("worker directory unavailable before launch") from None

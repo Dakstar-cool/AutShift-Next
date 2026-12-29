@@ -10,6 +10,7 @@ import forecast
 import ledger
 import operations
 import repair
+import routing
 import verify
 
 
@@ -64,6 +65,7 @@ def setup(store, cwd):
         raise ledger.Conflict("ledger bound to a different working directory")
     operations.setup(store)
     repair.setup(store)
+    routing.setup(store)
 
 
 def service(store):
@@ -227,6 +229,7 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
     return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "edit": dict(edit) if edit else None,
+            **routing.options(store, attempt),
             "diagnose": bool(edit and repair.describe(store, attempt)),
             "seeds": repair.sources(store, attempt, cgroup_root, adaptive=adaptive is not None)
             if edit else [],
@@ -376,6 +379,8 @@ def show(store, attempt=None):
         row = job(store, attempt)
         data = {k: row[k] for k in ("attempt", "plan", "task", "state", "thread", "turn",
                                     "resume_from", "answer", "error", "delivery", "model")}
+        if execution := routing.describe(store, attempt):
+            data["execution"] = execution
         data["limits"] = json.loads(row["limits"]) if row["limits"] else None
         edit = store.edit(attempt)
         if edit:

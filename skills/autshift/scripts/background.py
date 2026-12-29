@@ -52,7 +52,7 @@ def _posix_path(value, *, directory=False, codex=False):
 
 def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
                *, portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
-               reserve_mib=None, drain=False):
+               reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -63,6 +63,14 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
     extra = ["--jobs", str(jobs)] if jobs != 1 else []
     if type(adaptive) is not bool or type(usage) is not bool or type(drain) is not bool:
         raise ValueError("invalid scheduler flags")
+    if type(execution) is not str or execution not in ("auto", "direct", "orchestrated"):
+        raise ValueError("invalid execution mode")
+    if type(reuse_process) is not bool:
+        raise ValueError("invalid process reuse flag")
+    if execution != "orchestrated":
+        extra.extend(("--execution", execution))
+    if reuse_process:
+        extra.append("--reuse-process")
     if drain:
         extra.append("--drain")
     if usage:
@@ -105,7 +113,7 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
 
 def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
            portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
-           reserve_mib=None, drain=False):
+           reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False):
     """Return the dispatcher process. The caller verifies readiness against the ledger token."""
     if type(portable) is not bool:
         raise ValueError("invalid portable option")
@@ -123,7 +131,7 @@ def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1
     argv = _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token,
                       jobs, allow_edits, portable=portable, cgroup_root=cgroup_root,
                       adaptive=adaptive, check_jobs=check_jobs, usage=usage, reserve_mib=reserve_mib,
-                      drain=drain)
+                      drain=drain, execution=execution, reuse_process=reuse_process)
     return subprocess.Popen(
         argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

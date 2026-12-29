@@ -9,7 +9,7 @@ AutShift coordinates development in Codex from a plan you approve. It assigns in
 
 This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite and checks evidence against a specific build. On Windows, Linux and macOS, independent Codex chats can edit separate Git worktrees, run their assigned tests and contribute to a locally tested integration branch.
 
-[Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Adaptive dispatch](skills/autshift/references/adaptive.md) · [Repairs and forecasts](skills/autshift/references/recovery.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Execution and context](skills/autshift/references/execution.md) · [Adaptive dispatch](skills/autshift/references/adaptive.md) · [Repairs and forecasts](skills/autshift/references/recovery.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -133,6 +133,8 @@ The [live trial](docs/parallel.ru.md) follows two chats fixing JSON number overf
 ## Run background reviews
 
 Use the [read-only workflow](skills/autshift/references/dispatcher.md) to submit a review. By default one slot processes turns through the native Codex App Server. You can steer an active turn, interrupt it or continue the latest completed review chat. A lost connection requires reconciliation before a retry. Completed answers still need independent review.
+
+The [execution guide](skills/autshift/references/execution.md) shows how to attach selected files, lines or Python definitions to a brief. With `--execution auto --drain --jobs 1`, the dispatcher can run a single independent task synchronously. For consecutive read-only reviews, `--reuse-process` can keep one server while opening a new chat for each task. These options are off by default. Inspect `execution` in the attempt's `result`.
 
 The default total budget is 25% CPU and 2048 MiB of memory. Worker turns require the normal ChatGPT sign-in in Codex on the execution host. For Lima, keep the login, checkout, tools and ledger in the same Linux guest. A single-slot FIFO review queue uses schema 2 or later. Timed reports are configured separately.
 

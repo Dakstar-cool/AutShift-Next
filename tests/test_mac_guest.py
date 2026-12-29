@@ -133,6 +133,82 @@ class MacGuestTests(unittest.TestCase):
             self.assertEqual(self.invoke([*PROBE, *args]), (2, None))
             self.run_lima.assert_not_called()
 
+    def test_execution_routes_forward_literal_modes_without_bypassing_guest_cgroups(self):
+        for action in ("start", "serve"):
+            for mode in ("auto", "direct", "orchestrated"):
+                with self.subTest(action=action, mode=mode):
+                    args = [*DB, action, *CWD, "--codex", "/opt/bin/codex",
+                            "--execution", mode, *QUOTA]
+                    self.assertEqual(self.invoke([*DISPATCH, *args], response(SUCCESSES[action]))[0], 0)
+                    self.assertEqual(self.run_lima.call_args.args[0][10:], [DISPATCH[-2], *args])
+                    self.assertEqual(self.invoke([*DISPATCH, *args, "--reuse-process"]), (2, None))
+                    self.run_lima.assert_not_called()
+                    if action == "serve":
+                        code, _ = self.invoke(["--systemd-user", *DISPATCH, *args[:-2]], response(SUCCESSES[action]))
+                        self.assertEqual(code, 0)
+                        self.assertEqual(self.run_lima.call_args.args[0][-len(args[:-2]):], args[:-2])
+                        self.assertEqual(self.invoke(["--systemd-user", *DISPATCH, *args[:-2],
+                                                      "--reuse-process"]), (2, None))
+                        self.run_lima.assert_not_called()
+
+    def test_drain_receipts_require_a_real_stop_reason_or_a_live_start_pid(self):
+        stopped = {**LIMITS, "state": "stopped"}
+        for action in ("start", "serve"):
+            argv = [*DISPATCH, *DB, action, *CWD, "--codex", "/opt/bin/codex", *QUOTA]
+            for reason in ("empty", "idle", "shutdown", "pending"):
+                with self.subTest(action=action, reason=reason):
+                    body = {**stopped, "exit_reason": reason}
+                    code, receipt = self.invoke([*argv, "--drain"], response(body))
+                    self.assertEqual((code, receipt["state"], receipt["exit_reason"]), (0, "stopped", reason))
+                    self.assertEqual(self.invoke(argv, response(body)), (4, None))
+                    self.assertEqual(self.invoke([*argv, "--drain"], response(body, 3)), (3, None))
+            for bad in (stopped, {**stopped, "exit_reason": None}, {**stopped, "exit_reason": "error"},
+                        {**stopped, "exit_reason": "empty", "pid": 42},
+                        {**SUCCESSES["start"], "exit_reason": "pending"}):
+                self.assertEqual(self.invoke([*argv, "--drain"], response(bad)), (4, None))
+            if action == "start":
+                self.assertEqual(self.invoke([*argv, "--drain"], response(SUCCESSES[action]))[0], 0)
+
+    def test_context_selectors_remain_guest_relative_and_repeatable(self):
+        submit = [*CWD, "--prompt-file", "/srv/task.txt", "--plan", "1", "--task", "job", "--attempt", "edit"]
+        context = ["--context-file", "src/a b.py", "--context-lines", "src/a b.py:1-3",
+                   "--context-lines", "src/a b.py:2-5", "--context-symbol", "src/a b.py:Order.ready",
+                   "--context-symbol", "src/другой.py:check", "--context-file", "docs/note.md"]
+        edit = ["--allow-file", "src/a b.py", "--test", "tests/test_work.py", "--phase", "repair", "--compact"]
+        for action, extra in (("submit", []), ("submit-edit", edit)):
+            args = [*DB, action, *submit, *context, *extra]
+            with self.subTest(action=action), patch.object(
+                    mac_guest.brief_context, "_read", side_effect=AssertionError("read a guest file on Mac")):
+                code, _ = self.invoke([*DISPATCH, *args], response({"state": "ok"}))
+                self.assertEqual(code, 0)
+                self.assertEqual(self.run_lima.call_args.args[0][10:], [DISPATCH[-2], *args])
+
+    def test_unsafe_selectors_and_misplaced_worker_switches_never_reach_lima(self):
+        submit = [*CWD, "--prompt-file", "/srv/job.txt", "--plan", "1", "--task", "task", "--attempt", "a"]
+        edit = ["submit-edit", *submit, "--allow-file", "a.py", "--test", "tests/test_x.py"]
+        worker = ["serve", *CWD, "--codex", "/opt/bin/codex", *QUOTA]
+        cases = [
+            [*worker, "--execution", "auto --portable"], [*worker, "--execution", "AUTO"],
+            [*worker, "--execution", "direct", "--execution", "auto"],
+            [*worker, "--reuse-process", "--reuse-process"], [*worker, "--reuse-process", "false"],
+            [*worker, "--compact"], [*worker, "--context-file", "a.py"],
+            ["submit", *submit, "--compact"], ["submit", *submit, "--reuse-process"],
+            [*edit, "--execution", "auto"], [*edit, "--compact", "--compact"],
+            [*edit, "--allow-file", "../private"], [*edit, "--check", "pytest:/private.py"],
+            [*edit, "--context-file", "x.py", "--context-lines", "X.py:2-3"],
+            [*edit, *(["--context-file", "x.py"] * 65)],
+        ]
+        for key, value in (("--context-file", "/private"), ("--context-file", ".env"),
+                           ("--context-file", "a/../private"), ("--context-lines", "a.py:0-2"),
+                           ("--context-lines", "../private:1-2"), ("--context-lines", "C:/private:1-2"),
+                           ("--context-symbol", ".git/settings.py:private"),
+                           ("--context-symbol", "src/a.py:call()"), ("--context-symbol", "a.txt:func")):
+            cases.extend([["submit", *submit, key, value], [*edit, key, value]])
+        for args in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke([*DISPATCH, *DB, *args]), (2, None))
+                self.run_lima.assert_not_called()
+
     def test_transient_user_service_only_wraps_foreground_execution(self):
         names = set()
         for route, args in (

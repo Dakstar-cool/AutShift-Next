@@ -25,6 +25,8 @@ Each submission pins the current clean HEAD and checks prerequisites on that com
 
 The examples allow edits to tests and leave automatic repairs off. To [authorize up to three repairs](recovery.md), remove all check inputs from the editable list, select only explicit unittest, pytest or Node test files and set `--max-repairs` on the original submission. You can add broader checks at integration.
 
+For [source excerpts and shorter edit instructions](execution.md#select-context-for-a-review-or-edit), use the context selectors and optional `--compact` on `submit-edit`. Editable paths and checks remain mandatory.
+
 ## Start and observe
 
 ~~~powershell

@@ -8,11 +8,18 @@ the quotas. Nothing here limits the macOS hypervisor or native Mac processes.
 import argparse
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 import uuid
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import brief_context
+import test_runner
+import worktrees
 
 
 _PYTHON = ["/usr/bin/python3", "-I", "-B"]
@@ -61,18 +68,19 @@ except (ImportError, OSError, RuntimeError, ValueError):
 """
 _LIMITS = {"--cpu-percent", "--memory-mib", "--timeout"}
 _TESTS = {"--test", "--check"}
-_FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage", "--drain"}
+_CONTEXT = {"--context-file", "--context-lines", "--context-symbol"}
+_FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage", "--drain", "--compact"}
 _PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file"}
 _SUBMIT = {"--cwd", "--prompt-file", "--plan", "--task", "--attempt"}
-_WORKER = ({"--cwd", "--codex", "--cgroup-root"}, _LIMITS | {"--jobs", "--idle", "--allow-edits",
-                                                                      "--adaptive", "--usage", "--drain", "--check-jobs",
-                                                                      "--reserve-mib"})
+_WORKER = ({"--cwd", "--codex", "--cgroup-root"},
+           _LIMITS | {"--jobs", "--idle", "--allow-edits", "--adaptive", "--usage", "--drain",
+                      "--check-jobs", "--reserve-mib", "--execution"})
 # Required and optional public options. Never forward the internal serve token.
 _ACTIONS = {
     "check": ({"--cwd", "--cgroup-root"}, _LIMITS | _TESTS),
-    "submit": (_SUBMIT, {"--candidate", "--resume-from", "--model"}),
-    "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | {"--model", "--check-cpu", "--check-memory-mib",
-                                                        "--max-repairs", "--repair-file", "--phase"}),
+    "submit": (_SUBMIT, _CONTEXT | {"--candidate", "--resume-from", "--model"}),
+    "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | _CONTEXT | {
+        "--model", "--check-cpu", "--check-memory-mib", "--max-repairs", "--repair-file", "--phase", "--compact"}),
     "integrate": ({"--branch", "--attempt", "--cgroup-root"}, _LIMITS | _TESTS),
     "integration": ({"--branch"}, set()),
     "recover-integration": ({"--branch"}, set()),
@@ -130,10 +138,15 @@ def _validate(args, probe, systemd_user):
         if action not in ("check", "serve", "integrate", "retry-checks"):
             raise ValueError("--systemd-user requires a foreground execution action")
         required = required - {"--cgroup-root"}
-    repeatable = _TESTS | ({"--attempt"} if action == "integrate" else {"--allow-file"})
+    repeatable = _TESTS | _CONTEXT | ({"--attempt"} if action == "integrate" else {"--allow-file"})
+    context = {key: [] for key in _CONTEXT}
+    editable, tests = [], []
     seen = set()
     options = iter(args[1:])
     for key in options:
+        if key == "--reuse-process" and action in ("start", "serve"):
+            # Even without an explicit root, --systemd-user supplies one at exec.
+            raise ValueError("the Lima worker requires cgroups and cannot reuse processes")
         if key not in required | optional or (key in seen and key not in repeatable):
             raise ValueError("unsupported or repeated dispatcher option")
         seen.add(key)
@@ -144,10 +157,27 @@ def _validate(args, probe, systemd_user):
             raise ValueError("expected a separate dispatcher option value")
         if key in _PATHS:
             _absolute(value)
+        elif key == "--execution" and value not in ("auto", "direct", "orchestrated"):
+            raise ValueError("invalid execution mode")
+        elif key == "--phase" and value not in ("development", "repair"):
+            raise ValueError("invalid edit phase")
+        elif key in _CONTEXT:
+            context[key].append(value)
+        elif key == "--allow-file":
+            editable.append(value)
+        elif key in _TESTS:
+            tests.append(value)
     if "--cgroup-root" in required - seen:
         raise ValueError("execution requires --cgroup-root PATH")
     if not required <= seen or (action in ("check", "submit-edit") and not seen & _TESTS):
         raise ValueError("missing required dispatcher option")
+    # Syntax only. Resolve guest paths and read selected files only in the guest.
+    if seen & _CONTEXT:
+        brief_context._requests(context["--context-file"], context["--context-lines"], context["--context-symbol"])
+    if editable:
+        worktrees.validate_paths(editable)
+    if tests:
+        test_runner.validate_tests(tests)
     return action
 
 
@@ -216,7 +246,7 @@ def _checks_passed(checks):
     return checks["passed"]
 
 
-def _confirm(action, obj, code):
+def _confirm(action, obj, code, *, drain=False):
     if action != "probe" and "--cgroup-root" not in _ACTIONS[action][0]:
         return  # A receipt read may legitimately describe a failed integration.
     if obj.get("limit_mode") != "linux_cgroup_v2" or type(obj.get("hard_limits")) is not bool:
@@ -230,11 +260,18 @@ def _confirm(action, obj, code):
         return
     if not obj["hard_limits"]:
         raise ValueError
-    if action == "start":
-        if code or obj.get("state") != "started" or type(obj.get("pid")) is not int or obj["pid"] <= 1:
+    if action in ("start", "serve"):
+        # A finite batch can finish before start observes the worker PID.
+        if action == "start" and obj.get("state") == "started":
+            if code or type(obj.get("pid")) is not int or obj["pid"] <= 1 or "exit_reason" in obj:
+                raise ValueError
+            return
+        if code or obj.get("state") != "stopped" or "pid" in obj or (action == "start" and not drain):
             raise ValueError
-    elif action == "serve":
-        if code or obj.get("state") != "stopped":
+        if drain:
+            if obj.get("exit_reason") not in ("empty", "idle", "shutdown", "pending"):
+                raise ValueError
+        elif "exit_reason" in obj:
             raise ValueError
     elif action == "check":
         if _checks_passed(obj) != (code == 0):
@@ -278,7 +315,7 @@ def main(argv=None):
         obj = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_unique)
         if not isinstance(obj, dict) or not obj or {"host_system", "guest_system"} & obj.keys():
             raise ValueError
-        _confirm(action, obj, reply.returncode)
+        _confirm(action, obj, reply.returncode, drain="--drain" in args)
         obj.update(host_system="Darwin", guest_system="Linux")
         output = json.dumps(obj, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):

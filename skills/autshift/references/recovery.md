@@ -28,6 +28,7 @@ Use `--drain` with `serve` or `start` in FIFO or adaptive mode. The dispatcher t
 | `exit_reason` when stopped with `--drain` | Meaning |
 |---|---|
 | `empty` | No pending work at the last queue check. You can still submit new work. Check `status` and restart the dispatcher if work arrived after it exited. |
+| `pending` | With [`--execution direct`](execution.md), another job arrived during the single task. Inspect the queue and start a new session for the remaining work. |
 | `idle` | Paused tasks or deferred work, such as a saved edit waiting for memory, can keep the queue nonempty. The idle timeout still applies. Inspect the decision, release any deliberate pause with `resume` when ready, then restart if needed. |
 | `shutdown` | An explicit shutdown or a stop condition ended dispatch. Inspect `status` and the individual results before continuing. Pending jobs may remain. |
 

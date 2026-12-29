@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Choose a dispatch path under the ledger lock. Store counts, never source excerpts."""
+
+import json
+
+import ledger
+
+
+MODES = ("orchestrated", "auto", "direct")
+
+
+def setup(store):
+    store.db.execute("""CREATE TABLE IF NOT EXISTS dispatch_execution (
+        attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
+        compact INTEGER NOT NULL DEFAULT 0 CHECK(compact IN (0,1)),
+        context TEXT, receipt TEXT
+    )""")
+
+
+def configure(store, attempt, compact, context):
+    if compact or context:
+        store.db.execute("""INSERT INTO dispatch_execution(attempt,compact,context)
+                            VALUES(?,?,?)""", (attempt, int(compact), ledger.encode(context) if context else None))
+
+
+def options(store, attempt):
+    row = store.db.execute("SELECT compact,context FROM dispatch_execution WHERE attempt=?",
+                           (attempt,)).fetchone()
+    if not row:
+        return {}
+    return {"compact": bool(row["compact"]),
+            "saved_bytes": json.loads(row["context"])["saved_bytes"] if row["context"] else 0}
+
+
+def describe(store, attempt):
+    if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_execution'").fetchone():
+        return None
+    row = store.db.execute("SELECT * FROM dispatch_execution WHERE attempt=?", (attempt,)).fetchone()
+    if not row:
+        return None
+    receipt = json.loads(row["receipt"]) if row["receipt"] else {}
+    return dict(compact=bool(row["compact"]), context=json.loads(row["context"]) if row["context"] else None,
+                **receipt)
+
+
+def record(store, attempt, decision, lease, prompt, work):
+    proc = lease.proc
+    pid = getattr(proc, "pid", None)
+    label = getattr(proc, "autshift_key", None)
+    launches = getattr(proc, "autshift_starts", 1)
+    sent = len(prompt.encode("utf-8"))
+    saved = work.get("saved_bytes", 0)
+    if work.get("compact"):
+        import edit_jobs
+        saved += len(edit_jobs.edit_prompt(work["edit"], work["prompt"]).encode("utf-8")) - sent
+    receipt = dict(**decision, reused=lease.reused, process_id=label if isinstance(label, str) else None,
+                   pid=pid if type(pid) is int else None,
+                   launches=0 if lease.reused else launches if type(launches) is int else 1,
+                   sent_bytes=sent, full_bytes=sent + saved)
+    store.db.execute("""INSERT INTO dispatch_execution(attempt,receipt) VALUES(?,?)
+                        ON CONFLICT(attempt) DO UPDATE SET receipt=excluded.receipt""",
+                     (attempt, ledger.encode(receipt)))
+
+
+def _reason(store, args):
+    if not getattr(args, "drain", False):
+        return "persistent_service"
+    if getattr(args, "adaptive", False):
+        return "adaptive"
+    if getattr(args, "jobs", 1) != 1:
+        return "parallel"
+    rows = store.db.execute("""
+        SELECT j.attempt,j.resume_from,a.task,p.paused,p.check_cpu,p.check_memory,p.priority,
+               r.maximum FROM dispatch_jobs j JOIN attempts a ON a.id=j.attempt
+        LEFT JOIN dispatch_policy p ON p.attempt=j.attempt
+        LEFT JOIN edit_repairs r ON r.attempt=j.attempt WHERE j.state='queued' LIMIT 2""").fetchall()
+    if len(rows) != 1:
+        return "batch" if rows else "empty"
+    row = rows[0]
+    if row["paused"] or any(row[k] is not None for k in ("check_cpu", "check_memory", "priority")):
+        return "operation_policy"
+    if row["resume_from"]:
+        return "continuation"
+    if row["maximum"]:
+        return "repair_series"
+    task = store.tasks()[row["task"]]
+    if task["depends_on"]:
+        return "dependencies"
+    if {"vram_mib", "disk_mib"}.intersection(task["resources"]):
+        return "resource_requirements"
+    return "single_task"
+
+
+def choose(store, args):
+    """Call after reserve and before taking work, within the same transaction."""
+    mode = getattr(args, "execution", "orchestrated")
+    if mode not in MODES:
+        raise ValueError("invalid execution mode")
+    reason = "explicit" if mode == "orchestrated" else _reason(store, args)
+    if mode == "direct" and reason != "single_task":
+        raise ledger.Conflict(f"direct execution requires one independent finite task ({reason})")
+    return dict(route="direct" if reason == "single_task" else "orchestrated", reason=reason)

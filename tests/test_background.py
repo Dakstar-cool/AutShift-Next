@@ -77,6 +77,40 @@ sys.exit(int(status))
 
 
 class InputTests(unittest.TestCase):
+    def test_execution_mode_and_process_reuse_reach_serve_without_a_shell(self):
+        args = ["db", "codex", "repo", 50, 512, 30, 2, uuid4().hex]
+        for system, platform, options in [
+                ("nt", "win32", {}), ("posix", "darwin", {"portable": True}),
+                ("posix", "linux", {"cgroup_root": "/sys/fs/cgroup/guest"})]:
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.object(background, "os", SimpleNamespace(name=system)), \
+                    patch.object(background, "_path", side_effect=lambda p, **kw: p), \
+                    patch.object(background, "_posix_path", side_effect=lambda p, **kw: p), \
+                    patch.object(subprocess, "Popen") as start, \
+                    patch.multiple(subprocess, create=True, STARTUPINFO=lambda: SimpleNamespace(dwFlags=0),
+                                   STARTF_USESHOWWINDOW=1, SW_HIDE=0, CREATE_NO_WINDOW=0x08000000):
+                for mode in ("orchestrated", "auto", "direct"):
+                    for reuse in ((False,) if "cgroup_root" in options else (False, True)):
+                        background.launch(*args, **options, execution=mode, reuse_process=reuse)
+                        argv = start.call_args.args[0]
+                        self.assertEqual(argv.count("--execution"), int(mode != "orchestrated"))
+                        if mode != "orchestrated":
+                            self.assertEqual(argv[argv.index("--execution") + 1], mode)
+                        self.assertEqual(argv.count("--reuse-process"), int(reuse))
+                        self.assertFalse(start.call_args.kwargs["shell"])
+                        if "cgroup_root" in options:
+                            self.assertEqual(argv[-2:], ["--cgroup-root", options["cgroup_root"]])
+
+    def test_rejects_nonliteral_modes_and_nonboolean_reuse(self):
+        args = ["db", "codex", "repo", 50, 512, 30, 2, uuid4().hex]
+        with patch.object(background, "_path", side_effect=AssertionError("path resolved before validation")):
+            for mode in (False, None, "auto --allow-edits", "DIRECT", "direct\n", [], "--token"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    background._arguments(*args, execution=mode)
+            for reuse in (0, 1, None, "yes", "false", []):
+                with self.subTest(reuse=reuse), self.assertRaises(ValueError):
+                    background._arguments(*args, reuse_process=reuse)
+
     def test_only_absolute_local_paths_without_expansion(self):
         background._check_path(r"C:\some space\тест & 'value'")
         for value in (None, "relative.js", "C:here", r"\\machine\share\code",
