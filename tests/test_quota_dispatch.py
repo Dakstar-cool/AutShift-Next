@@ -103,7 +103,7 @@ class QuotaDispatch(unittest.TestCase):
         pipes = SimpleNamespace(set_blocking=Mock(), read=Mock(return_value=frame))
         with (patch.object(test_runner, "os", pipes),
               patch.object(build_profiles, "_tool", return_value="/usr/bin/node"),
-              patch.object(process_host, "capture_tail", return_value=(0, b"1 0"))):
+              patch.object(process_host, "capture_tail", return_value=(0, b"1 0 0"))):
             result = self.invoke("check", "--cwd", str(self.repo), *self.quota,
                                  "--test", "tests/test_api.py", "--check", "node:tests/api.mjs",
                                  "--cpu-percent", "37", "--memory-mib", "543")
