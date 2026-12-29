@@ -27,7 +27,11 @@ def unique_object(pairs):
     return obj
 
 
-def read_document(path, label):
+def _invalid_constant(_):
+    raise InvalidInput("nonstandard JSON number")
+
+
+def read_json(path, label):
     try:
         if not path.is_file():
             raise InvalidInput(f"{label} must be a regular file")
@@ -35,13 +39,18 @@ def read_document(path, label):
             raw = stream.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise InvalidInput(f"{label} exceeds 1 MiB")
-        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
+        return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object,
+                          parse_constant=_invalid_constant)
     except InvalidInput:
         raise
     except OSError:
         raise InvalidInput(f"cannot read {label}") from None
     except (ValueError, RecursionError):
         raise InvalidInput(f"{label} must contain valid UTF-8 JSON with unique keys") from None
+
+
+def read_document(path, label):
+    data = read_json(path, label)
     if not isinstance(data, dict) or type(data.get("v")) is not int or data["v"] != 1:
         raise InvalidInput(f"{label} must be a version 1 object")
     return data

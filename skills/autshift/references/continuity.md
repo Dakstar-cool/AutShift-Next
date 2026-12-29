@@ -2,6 +2,8 @@
 
 ## Keep one current record
 
+For a local, approved multi-task plan, the [SQLite ledger](ledger.md) can serve as the single record of assignments, attempts and checks. Link it to the agreed scope and the existing tracker rather than maintaining two independently editable task lists. A ledger has no background listener. Check it when the coordinator resumes or receives an event.
+
 Use the project's existing tracking method. If there is none, keep a short record in this chat or an approved local artifact directory. For read-only work, keep it in the chat. Keep operational notes out of commits and leave project instructions unchanged. Omit secrets, raw user data, and full logs.
 
 The coordinator is the sole author of the shift log. Update a single record at each handoff, after integration, whenever constraints change, and before pausing. The following example tracks CSV export in a local app.

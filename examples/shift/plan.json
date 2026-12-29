@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "plan": 4,
+  "goal": "AP-03",
+  "tasks": [
+    {
+      "id": "AP-03",
+      "required": ["api", "android"],
+      "depends_on": [],
+      "priority": 1,
+      "resources": {}
+    },
+    {
+      "id": "AP-04",
+      "required": ["package"],
+      "depends_on": ["AP-03"],
+      "priority": 2,
+      "resources": {"cpu": 2, "memory_mib": 2048, "disk_mib": 1024}
+    }
+  ]
+}

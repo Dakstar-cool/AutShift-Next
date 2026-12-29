@@ -102,6 +102,8 @@ Use only levels supported by both the model and the tool. If the desired level i
 
 ## Coordinate the work
 
+For multi-step work with handoffs or recovery, use the [local ledger](references/ledger.md) when the project permits local state and a trusted coordinator has an approved plan. Reserve each task before dispatch, reconcile unknown outcomes before retrying and keep one authority for assignment. A Beads import is a draft. A resource recommendation is advisory. If no approved storage is available, use the existing shift log and disclose the limits of manual reconciliation.
+
 - Track each task's dependencies, owner, files in scope, and verification method. Unblock downstream work first and take one important scenario through to completion early. Integrate finished pieces as they arrive.
 - Assign one owner to each shared file, contract, and integration step. For overlapping edits, use isolated checkouts with a known base or hand work off sequentially. Stagger operations competing for memory, a build directory, port, device, or database.
 - Keep the combined build, schedule, and report with the coordinator. Workers cannot expand the scope.
@@ -109,6 +111,8 @@ Use only levels supported by both the model and the tool. If the desired level i
 - When an error repeats, stop identical attempts. Check the baseline, diagnose the cause, and test a different hypothesis. If no progress is possible, record the blocker and switch tasks. If an external operation has an uncertain outcome, check whether it took effect before retrying.
 
 ## Pause and resume
+
+With a ledger, inspect `show` for the actual candidate and read `history` since the saved cursor. Verify that previous writers have stopped before confirming a handoff. A failed or interrupted Codex turn can leave a build running. Never infer permission to stop an external process from its ledger state.
 
 Keep a shift log as described in the continuity guide when coordinating multiple workers, planning a timed report, or resuming after a pause. If scheduling is unavailable, disclose the limitation and keep working. If the session is active at report time, deliver the update there. Otherwise report on completion without promising delayed delivery.
 

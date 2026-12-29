@@ -7,9 +7,9 @@
 
 AutShift coordinates development in Codex from a plan you approve. It assigns independent work, keeps track of unfinished tasks and helps you review the integrated result. Use it for an overnight shift or a handoff during the day.
 
-This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. The first core component checks whether a worker's report matches a specific build and independent test records. Scheduling and worker management still depend on the Codex client.
+This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its optional local coordinator keeps assignments in SQLite, validates dependencies after a restart and checks evidence against a specific build. Scheduling and worker management still depend on the Codex client.
 
-[Try the handoff check](#verify-a-handoff) · [Research and decisions (Russian)](docs/research/next/README.md) · [Roadmap (Russian)](docs/research/next/roadmap.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Research (Russian)](docs/research/next/README.md) · [Delivery plan (Russian)](docs/local-core.ru.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -75,6 +75,25 @@ After the report, work continues until the plan is complete, subject to your lim
 The coordinator keeps related changes with one worker and chooses a model and reasoning level for each independent task. It considers available Codex usage limits, CPU load, memory, and free disk space. For example, while a build occupies the test environment, another chat can review code in an existing checkout.
 
 Features depend on your Codex environment. If separate chats are unavailable, work can continue in the current chat. Timed reports require a scheduler. AutShift follows project rules and respects the permissions you've granted. Publishing or changing production services requires explicit permission.
+
+## Run a local shift
+
+Use Python 3.12+ with SQLite. The core needs no external Python packages or background server. Run this offline scenario from the repository root to try the workflow in a temporary directory.
+
+```sh
+uv run --offline python -I -B tests/test_shift_flow.py -v
+```
+
+Two processes compete for one task. The winning attempt fails, the coordinator reconciles it, and a human takes over. The scenario verifies the goal on one build and checks that a different build still needs evidence. Inputs are synthetic and no model is called.
+
+| What you need | Start here |
+|---|---|
+| Record work, transfer ownership or resume after closing a chat | [Step-by-step ledger example](skills/autshift/references/ledger.md) |
+| Turn a compatible local Beads export into a draft for review | [Beads JSONL importer](docs/integrations/beads.md) |
+| Prioritize the release path and assess a batch using a fresh resource snapshot | [Planning and resource estimates](docs/integrations/planning.md) |
+| Import a saved Codex App Server notification or identify a clean Git commit | [Codex and Git checks](docs/integrations/codex-git.md) |
+
+Keep the database and trusted evidence outside the worker's write scope. The ledger records actions you take. Its recommendations do not start jobs, reserve hardware or stop processes. For one-off work you can use the checker below without creating a database.
 
 ## Verify a handoff
 
