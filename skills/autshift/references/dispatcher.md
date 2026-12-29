@@ -1,0 +1,76 @@
+# Background Codex workers on Windows
+
+Use the [dispatcher](../scripts/dispatcher.py) for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For changes to the checkout or tasks that need more permissions, use the regular supervised handoff.
+
+## Before the first job
+
+- Use local Windows 10+ with Windows Script Host for background mode, Python 3.12+ with SQLite, and the trusted native `codex.exe` with App Server support. Tested with Codex CLI 0.147.0. Use a signed-in ChatGPT account with available capacity. The adapter rejects API-key authentication and other providers. Turns use the account's normal allowance.
+- Use one private local directory for the ledger, lock file and prompts. Keep it outside an isolated, trusted checkout. Protect both directories, the Codex profile and the skill installation from other writers. Do not copy a running database, rename its lock file or use a network, synchronized or shared path. Use the same checkout path for the life of the queue.
+- Review the instructions and configuration in the profile and checkout. Codex may send context to its provider and keep thread history. Read-only mode still allows reading local data and running permitted commands. Keep sensitive files out of reach. Never queue secrets. An answer is untrusted text.
+- The first `submit`, `start` or `serve` opts this ledger into SQLite schema 2. Make a backup of an idle ledger before upgrading. Existing plans, attempts and events stay intact. Old clients reject the new schema. The plan and evidence formats stay at v1.
+
+## First review in PowerShell
+
+Start in a trusted clone of AutShift Next with uv installed. Set `$codex` to your installed native executable outside the checkout. The sample uses the Windows command lookup when the native binary is on PATH. With an npm install, supply the absolute path to the vendor binary. A `.cmd` shim will be rejected.
+
+~~~powershell
+$codex = (Get-Command codex.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$checkout = (Get-Location).Path
+$scripts = Join-Path $checkout 'skills/autshift/scripts'
+$shift = Join-Path $scripts 'shift.py'
+$worker = Join-Path $scripts 'dispatcher.py'
+$session = Join-Path (Split-Path -Parent $checkout) ('shift-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $session -ErrorAction Stop | Out-Null
+$db = Join-Path $session 'review.db'
+$plan = Join-Path $session 'plan.json'
+$brief = Join-Path $session 'brief.txt'
+'{"v":1,"plan":1,"goal":"audit","tasks":[{"id":"audit","required":["review"],"depends_on":[],"priority":1,"resources":{}},{"id":"followup","required":["test-design"],"depends_on":[],"priority":2,"resources":{}}]}' | Set-Content -LiteralPath $plan -Encoding UTF8
+'Read skills/autshift/scripts/ledger.py. Explain when a completed attempt is verified. Cite the functions and propose one regression test. Make no changes.' | Set-Content -LiteralPath $brief -Encoding UTF8
+uv run --offline --python 3.12 python -I -B $shift --db $db init --plan $plan
+uv run --offline --python 3.12 python -I -B $worker --db $db submit --cwd $checkout --plan 1 --task audit --attempt a1 --prompt-file $brief
+~~~
+
+Both commands run locally. Inspect the ledger and brief before continuing. Starting the worker sends the queued task to Codex. A running dispatcher also picks up new submissions.
+
+~~~powershell
+uv run --offline --python 3.12 python -I -B $worker --db $db start --cwd $checkout --codex $codex --cpu-percent 25 --memory-mib 2048 --timeout 300 --idle 60
+uv run --offline --python 3.12 python -I -B $worker --db $db status
+uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt a1
+~~~
+
+Use `serve` in place of `start` for a foreground run. Background mode creates a one-use local JScript for `wscript.exe //B //NoLogo`. The script starts the installed Python interpreter with fixed arguments, hides the console and relays the exit code. The launcher rejects paths containing percent signs. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+
+## Operating the queue
+
+Run `dispatcher.py --db PATH COMMAND` through the same interpreter. Each submission claims a task atomically and supplies the expected `--plan` version. Use unique attempt IDs. If a task has prerequisites, supply `--candidate BUILD` for an independently confirmed build. The dispatcher checks the prerequisite evidence at submission and before dispatch. It does not pin the checkout. Keep it stable and recheck it before accepting a result.
+
+| Command | Behavior |
+|---|---|
+| `submit --cwd DIR --plan 1 --task audit --attempt a1 --prompt-file FILE` | Queue an explicit UTF-8 brief of up to 64 KiB. Only queued tasks run, in submission order. A planner recommendation alone starts nothing. |
+| `submit … --model MODEL` | Request a visible model from `model/list`. The default comes from the current account's catalog. An unavailable explicit choice stops the attempt. The coordinator's profile is unchanged. |
+| `submit … --task followup --attempt a2 --resume-from a1` | Continue the latest completed, still-owned chat in this plan. Uses its model unless overridden. The server must confirm the same idle thread, directory and last completed turn. Use a new brief. |
+| `steer --attempt a1 --prompt-file FILE` | Request additional instructions for the current turn. Wait for `steer_ack` in `delivery`. A request can lose a race with completion and remain unconfirmed. |
+| `interrupt --attempt a1` | Cancel a queued task or request interruption of the active turn. Check the actual outcome. An acknowledgement alone does not establish interruption. |
+| `shutdown` | Finish the current job and leave other jobs queued. To stop the current turn too, request `interrupt` separately. |
+| `status` | Show the current plan's jobs, dispatcher lock, last registered PID, drain flag, errors and recovery requirement. The PID is informational. |
+| `result --attempt a1` | Read the stored answer, model, applied limits, delivery and thread/turn IDs. The queue retains answers and identifiers locally. |
+| `recover --attempt a1 --stopped` | After confirming shutdown and reconciling external effects, release an unresolved job under the exclusive lock. This does not signal a process. |
+
+The default turn timeout is 300 seconds. At timeout the client requests interruption and allows up to five more seconds for confirmation. Startup, RPC handshakes and cleanup take additional time. The dispatcher exits after 60 idle seconds by default. Exit codes are 0 for a successful command, 2 for invalid input, 3 for conflicts and 4 for storage or runtime errors. Always inspect the recorded turn state.
+
+## Recovery and acceptance
+
+1. Check `status` and the attempt's `result`. For active work, wait or use `interrupt`. Do not use manual ledger commands to race a managed turn. For a blocked head of the queue, inspect `error`, adjust the caps or cancel that item. No automatic retries occur.
+2. If the service has exited with `starting`, `running` or `uncertain`, check the chat, outstanding processes, artifacts and any side effects. An RPC may have succeeded before its response was lost. Only after confirming the old work has stopped, use `recover --attempt ID --stopped`. Restarting cannot replay that job.
+3. A confirmed `failed` turn drains the queue. An `interrupted` turn allows independent jobs to continue. Reconcile either outcome with `shift.py stop --attempt ID --stopped` once it is safe. Submit a new attempt ID to retry. Check dependencies again before restarting.
+4. A `completed` turn becomes `review`. Verify the candidate with independent evidence through [the handoff contract](handoff.md) and `shift.py accept`. Never execute commands in a response automatically.
+
+## Boundaries
+
+The worker talks to [Codex App Server](https://learn.chatgpt.com/docs/app-server) over private stdio. It requests read-only access, no sandbox network access and no approvals. It disables apps, plugins, hooks, nested agents and web search for its process. It checks effective MCP configuration, restarting once with named servers disabled if needed. No model turn starts while the checked configuration still has enabled MCP servers. The server itself needs connectivity to Codex. Use a trusted CLI and configuration. This adapter does not provide whole-machine isolation.
+
+The [Windows Job Object](../scripts/winjob.py) covers each new App Server process and descendants in that job. The child is created suspended with the job attached. The launcher verifies membership and both limits before resuming the thread. Closing the private job terminates its remaining processes. External services, remote inference, the dispatcher itself, unrelated processes, GPU and disk use are outside the cap.
+
+`--cpu-percent` is a hard cap of 1–100 percent of available processor capacity, relative to any enclosing job. `--memory-mib` limits aggregate committed memory. Neither reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured caps. Tasks with disk or GPU requirements need manual dispatch. The queue stops on unsupported controls instead of launching without limits.
+
+See Microsoft's [process creation attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [CPU rate control](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_cpu_rate_control_information) and [job memory limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information).

@@ -1,0 +1,429 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-caller Codex App Server v2 client for a supervised binary stdio process.
+
+The caller owns the process and closes its pipes after stopping it. A timeout
+leaves the outcome uncertain. Reconcile it before issuing another command.
+"""
+
+from collections import deque
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import threading
+import time
+
+
+_LIMIT = 8 * 1024 * 1024
+_TERMINAL = ("completed", "failed", "interrupted")
+_READ_ONLY = {"type": "readOnly", "networkAccess": False}
+_DENY = {
+    "item/commandExecution/requestApproval": {"decision": "decline"},
+    "item/fileChange/requestApproval": {"decision": "decline"},
+    "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
+    "mcpServer/elicitation/request": {"action": "decline", "content": None, "_meta": None},
+    "item/tool/requestUserInput": {"answers": {}},
+    "item/tool/call": {"contentItems": [], "success": False},
+    "applyPatchApproval": {"decision": "abort"},
+    "execCommandApproval": {"decision": "abort"},
+}
+
+
+class _Rejected(RuntimeError):
+    """A matching RPC error. Server text may contain secrets."""
+
+
+def _seconds(value):
+    if type(value) not in (int, float) or not 0 < value <= threading.TIMEOUT_MAX:
+        raise ValueError("invalid Codex timeout")
+    return float(value)
+
+
+def _left(end):
+    seconds = end - time.monotonic()
+    if seconds <= 0:
+        raise RuntimeError("Codex response timed out")
+    return seconds
+
+
+def _id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:+-]{0,127}", value):
+        raise ValueError("invalid Codex identifier")
+    return value
+
+
+def _input(text):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("a nonempty worker message is required")
+    return [{"type": "text", "text": text, "text_elements": []}]
+
+
+def _same_dir(expected, actual):
+    try:
+        return isinstance(actual, str) and Path(actual).is_absolute() and os.path.samefile(expected, actual)
+    except (OSError, ValueError):
+        return False
+
+
+def _object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _invalid_constant(_):
+    raise ValueError("invalid JSON number")
+
+
+def _reader(stream, inbox, overflow):
+    # Read on a separate thread even on Windows, where select() cannot poll pipes.
+    while True:
+        try:
+            line = stream.readline(_LIMIT + 1)
+            if not line or len(line) > _LIMIT:
+                raise ValueError("invalid frame")
+            packet = json.loads(line.decode("utf-8"), object_pairs_hook=_object,
+                                parse_constant=_invalid_constant)
+            if not isinstance(packet, dict):
+                raise ValueError("invalid frame")
+        except (OSError, ValueError, RecursionError):
+            packet = None
+        try:
+            inbox.put(packet, timeout=1)
+        except queue.Full:
+            # The caller may have already stopped the child and abandoned this client.
+            # Never keep a blocked daemon (and the queued private messages) alive.
+            overflow.set()
+            return
+        if packet is None:
+            return
+
+
+def _answer(item):
+    if (isinstance(item, dict) and item.get("type") == "agentMessage"
+            and item.get("phase") in (None, "final_answer") and isinstance(item.get("text"), str)):
+        return item["text"]
+    return ""
+
+
+def _acknowledge(callback, action):
+    if callback is not None:
+        try:
+            callback(action)
+        except Exception:
+            raise RuntimeError("could not record worker control acknowledgement") from None
+
+
+def _outcome(turn):
+    status = turn.get("status")
+    if status not in _TERMINAL or (status == "completed" and turn.get("error") is not None):
+        raise RuntimeError("inconsistent Codex terminal status")
+    items = turn.get("items", [])
+    if not isinstance(items, list):
+        raise RuntimeError("invalid Codex turn items")
+    text = next((msg for item in reversed(items) if (msg := _answer(item))), "")
+    result = {"status": status, "text": text}
+    # Preserve only standardized categories. Raw messages may contain customer data.
+    error = turn.get("error")
+    if status == "failed" and isinstance(error, dict):
+        code = error.get("codexErrorInfo")
+        if isinstance(code, dict) and len(code) == 1:
+            code = next(iter(code))
+        if code in ("usageLimitExceeded", "sessionBudgetExceeded", "contextWindowExceeded",
+                    "serverOverloaded", "unauthorized", "badRequest", "sandboxError",
+                    "internalServerError", "httpConnectionFailed", "responseStreamDisconnected",
+                    "responseStreamConnectionFailed", "responseTooManyFailedAttempts", "other"):
+            result["error"] = code
+    return result
+
+
+class Client:
+    """One foreground operation at a time. Control callbacks must return promptly."""
+
+    def __init__(self, proc, timeout=30):
+        self.timeout = _seconds(timeout)
+        self._stdin = proc.stdin
+        self._inbox = queue.Queue(maxsize=32)
+        self._overflow = threading.Event()
+        self._serial = 0
+        self._chatgpt = False
+        self._dirs = {}
+        self._notes = deque(maxlen=32)
+        threading.Thread(target=_reader, args=(proc.stdout, self._inbox, self._overflow), daemon=True).start()
+        end = time.monotonic() + self.timeout
+        self._rpc("initialize", {"clientInfo": {"name": "autshift", "title": "AutShift",
+                                               "version": "1"}, "capabilities": None}, end)
+        self._send({"method": "initialized"}, end)
+
+    def _send(self, packet, end):
+        data = json.dumps(packet, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+        if len(data) > _LIMIT:
+            raise ValueError("Codex request too large")
+        sent = threading.Event()
+        stream = self._stdin
+
+        def write():
+            try:
+                if stream.write(data) == len(data):
+                    stream.flush()
+                    sent.set()
+            except (OSError, ValueError):
+                pass
+
+        # A child which stopped reading can also block writes indefinitely.
+        _left(end)
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(_left(end))
+        if not sent.is_set():
+            raise RuntimeError("Codex write failed or timed out")
+
+    def _receive(self, end, poll=None):
+        if self._overflow.is_set():
+            raise RuntimeError("Codex event queue overflow")
+        left = _left(end)
+        try:
+            msg = self._inbox.get(timeout=left if poll is None else min(poll, left))
+        except queue.Empty:
+            if poll is not None:
+                return None
+            raise RuntimeError("Codex response timed out") from None
+        if msg is None:
+            raise RuntimeError("Codex connection closed or sent an invalid frame")
+        if "method" not in msg:
+            return msg
+        method = msg["method"]
+        if not isinstance(method, str):
+            raise RuntimeError("invalid Codex method")
+        if "id" in msg:
+            if type(msg["id"]) not in (int, str):
+                raise RuntimeError("invalid server request identifier")
+            reply = {"id": msg["id"]}
+            if method in _DENY:
+                reply["result"] = _DENY[method]
+            else:
+                reply["error"] = {"code": -32601, "message": "Unsupported client request"}
+            self._send(reply, end)
+            return None
+
+        # Notifications can arrive before the corresponding RPC reply.
+        params = msg.get("params")
+        if isinstance(params, dict):
+            thread = params.get("threadId")
+            if method == "turn/completed" and isinstance(params.get("turn"), dict):
+                turn = params["turn"]
+                self._notes.append((thread, turn.get("id"), turn, ""))
+            elif method == "item/completed" and (text := _answer(params.get("item"))):
+                self._notes.append((thread, params.get("turnId"), None, text))
+        return None
+
+    def _rpc(self, method, params, end=None):
+        deadline = time.monotonic() + self.timeout
+        if end is not None:
+            deadline = min(end, deadline)
+        self._serial += 1
+        self._send({"id": self._serial, "method": method, "params": params}, deadline)
+        while True:
+            msg = self._receive(deadline)
+            if msg is None:
+                continue
+            if type(msg.get("id")) is not int or msg["id"] != self._serial:
+                raise RuntimeError("unexpected Codex response identifier")
+            if "error" in msg:
+                raise _Rejected(f"Codex rejected {method}")
+            if not isinstance(msg.get("result"), dict):
+                raise RuntimeError("invalid Codex response")
+            return msg["result"]
+
+    def require_chatgpt(self):
+        self._chatgpt = False
+        account = self._rpc("account/read", {"refreshToken": False}).get("account")
+        if not isinstance(account, dict) or account.get("type") != "chatgpt":
+            raise RuntimeError("a signed-in ChatGPT account is required")
+        self._chatgpt = True
+
+    def enabled_servers(self, cwd):
+        config = self._rpc("config/read", {"includeLayers": False, "cwd": str(cwd)})
+        servers = config["config"].get("mcp_servers", {})
+        return [key for key, cfg in servers.items() if cfg.get("enabled") is not False]
+
+    def catalog_model(self, requested=None):
+        """Only select visible models reported for this account, never the global profile."""
+        cursor = None
+        for _ in range(10):
+            page = self._rpc("model/list", {"includeHidden": False, "limit": 100, "cursor": cursor})
+            for entry in page["data"]:
+                if entry.get("hidden") is not False:
+                    continue
+                if (requested is None and entry.get("isDefault") is True
+                        or requested is not None and entry["model"] == requested):
+                    return _id(entry["model"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        raise RuntimeError("no matching visible model in the Codex catalog")
+
+    def open(self, cwd, thread=None, *, model=None):
+        try:
+            root = Path(cwd).resolve(strict=True)
+            if not root.is_dir():
+                raise ValueError("invalid directory")
+        except (TypeError, OSError, RuntimeError, ValueError):
+            raise ValueError("invalid worker directory") from None
+        if not self._chatgpt:
+            self.require_chatgpt()
+        params = {
+            "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
+            "config": {"web_search": "disabled", "mcp_servers": {},
+                       "features": {"plugins": False, "apps": False, "multi_agent": False,
+                                    "request_permissions_tool": False}},
+        }
+        if model is not None:
+            params["model"] = _id(model)
+        if thread is None:
+            params.update(cwd=str(root), ephemeral=False, modelProvider="openai")
+            result = self._rpc("thread/start", params)
+        else:
+            # Do not overwrite a stored cwd to make an unrelated thread appear to match.
+            params["threadId"] = _id(thread)
+            result = self._rpc("thread/resume", params)
+        info = result.get("thread")
+        if (not isinstance(info, dict) or (thread is not None and info.get("id") != thread)
+                or not _same_dir(root, result.get("cwd")) or not _same_dir(root, info.get("cwd"))):
+            raise RuntimeError("Codex thread or directory mismatch")
+        policy = result.get("sandbox")
+        if model is not None and result.get("model") != model:
+            raise RuntimeError("unexpected worker model")
+        if result.get("modelProvider") != "openai" or info.get("modelProvider") != "openai":
+            raise RuntimeError("unexpected worker model provider")
+        if (not isinstance(policy, dict) or policy.get("type") != "readOnly"
+                or policy.get("networkAccess") is not False or result.get("approvalPolicy") != "never"
+                or result.get("approvalsReviewer", "user") != "user" or info.get("ephemeral")):
+            raise RuntimeError("Codex did not confirm the requested worker restrictions")
+        key = _id(info.get("id"))
+        self._dirs[key] = root
+        return key
+
+    def start(self, thread, prompt):
+        if _id(thread) not in self._dirs:
+            raise ValueError("open the worker thread before starting a turn")
+        result = self._rpc("turn/start", {
+            "threadId": thread, "input": _input(prompt), "cwd": str(self._dirs[thread]),
+            "sandboxPolicy": _READ_ONLY, "approvalPolicy": "never", "approvalsReviewer": "user",
+        })
+        turn = result.get("turn")
+        if not isinstance(turn, dict) or result.get("threadId", thread) != thread:
+            raise RuntimeError("invalid Codex turn response")
+        key = _id(turn.get("id"))
+        if turn.get("status") in _TERMINAL:
+            self._notes.append((thread, key, turn, ""))
+        return key
+
+    def read(self, thread, *, _end=None):
+        result = self._rpc("thread/read", {"threadId": _id(thread), "includeTurns": True}, _end)
+        info = result.get("thread")
+        if (not isinstance(info, dict) or info.get("id") != thread
+                or not isinstance(info.get("turns"), list)
+                or not isinstance(info.get("status"), dict)
+                or info["status"].get("type") not in ("notLoaded", "idle", "active", "systemError")
+                or (thread in self._dirs and not _same_dir(self._dirs[thread], info.get("cwd")))):
+            raise RuntimeError("Codex history mismatch")
+        return info
+
+    def interrupt(self, thread, turn, *, _end=None):
+        self._rpc("turn/interrupt", {"threadId": _id(thread), "turnId": _id(turn)}, _end)
+
+    def _history(self, thread, turn, end):
+        try:
+            items = self.read(thread, _end=end)["turns"]
+        except _Rejected:
+            return None
+        found = [item for item in items if isinstance(item, dict) and item.get("id") == turn]
+        if len(found) > 1:
+            raise RuntimeError("ambiguous Codex turn history")
+        if found and found[0].get("status") != "inProgress":
+            return _outcome(found[0])
+        return None
+
+    def _control_rpc(self, method, params, thread, turn, end):
+        try:
+            return self._rpc(method, params, end), None
+        except _Rejected:
+            # A turn can finish between polling and delivery. A rejected request
+            # is never acknowledged, even if the terminal state can be reconciled.
+            outcome = self._history(thread, turn, end)
+            if outcome:
+                return None, outcome
+            raise
+
+    def wait(self, thread, turn, timeout, control=None, acknowledged=None):
+        """Wait up to timeout seconds, then allow up to five seconds for a confirmed stop."""
+        target = (_id(thread), _id(turn))
+        stop_at = time.monotonic() + _seconds(timeout)
+        end = stop_at + 5
+        check_at = time.monotonic() + 2
+        control_at = 0
+        stopping = False
+        text = ""
+        while True:
+            _left(end)
+            terminal = None
+            for tid, uid, result, message in self._notes:
+                if (tid, uid) != target:
+                    continue
+                if result is not None:
+                    terminal = _outcome(result)
+                elif message:
+                    text = message
+            now = time.monotonic()
+            # Keep the control channel available near the stop deadline.
+            if terminal or (now >= check_at and (stopping or now + self.timeout < stop_at)):
+                history = self._history(thread, turn, end)
+                if terminal and history and history["status"] != terminal["status"]:
+                    raise RuntimeError("Codex terminal status disagrees with history")
+                if history or terminal:
+                    verdict = history or terminal
+                    verdict["text"] = verdict["text"] or (terminal or {}).get("text") or text
+                    return verdict
+                check_at = time.monotonic() + 2
+            if stopping:
+                action = None
+            elif time.monotonic() >= stop_at:
+                action = "timeout"
+            elif control is not None and time.monotonic() >= control_at:
+                try:
+                    action = control()
+                except Exception:
+                    raise RuntimeError("worker control unavailable") from None
+                control_at = time.monotonic() + 0.2
+                if action == "timeout":
+                    raise ValueError("invalid worker control")
+            else:
+                action = None
+            if action in ("interrupt", "timeout"):
+                end = min(end, time.monotonic() + 5)
+                _, terminal = self._control_rpc("turn/interrupt", {"threadId": thread, "turnId": turn},
+                                                thread, turn, end)
+                if terminal:
+                    return terminal
+                if action == "interrupt":
+                    _acknowledge(acknowledged, "interrupt")
+                stopping = True
+                continue
+            if isinstance(action, dict) and action.keys() == {"steer"}:
+                reply, terminal = self._control_rpc(
+                    "turn/steer", {"threadId": thread, "expectedTurnId": turn,
+                                   "input": _input(action["steer"])}, thread, turn, end)
+                if terminal:
+                    return terminal
+                if reply.get("turnId") != turn:
+                    raise RuntimeError("Codex steering target mismatch")
+                _acknowledge(acknowledged, "steer")
+                continue
+            if action is not None:
+                raise ValueError("invalid worker control")
+            delay = 0.2 if stopping else min(0.2, max(0, stop_at - time.monotonic()))
+            if self._receive(end, poll=delay) is not None:
+                raise RuntimeError("unexpected Codex response outside request")

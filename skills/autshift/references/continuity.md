@@ -2,7 +2,7 @@
 
 ## Keep one current record
 
-For a local, approved multi-task plan, the [SQLite ledger](ledger.md) can serve as the single record of assignments, attempts and checks. Link it to the agreed scope and the existing tracker rather than maintaining two independently editable task lists. A ledger has no background listener. Check it when the coordinator resumes or receives an event.
+For a local, approved multi-task plan, the [SQLite ledger](ledger.md) can serve as the single record of assignments, attempts and checks. Link it to the agreed scope and the existing tracker. Check it when the coordinator resumes or receives an event. When using the optional [Windows dispatcher](dispatcher.md), inspect its queue and active worker before issuing any new assignment.
 
 Use the project's existing tracking method. If there is none, keep a short record in this chat or an approved local artifact directory. For read-only work, keep it in the chat. Keep operational notes out of commits and leave project instructions unchanged. Omit secrets, raw user data, and full logs.
 

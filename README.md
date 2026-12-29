@@ -7,9 +7,9 @@
 
 AutShift coordinates development in Codex from a plan you approve. It assigns independent work, keeps track of unfinished tasks and helps you review the integrated result. Use it for an overnight shift or a handoff during the day.
 
-This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its optional local coordinator keeps assignments in SQLite, validates dependencies after a restart and checks evidence against a specific build. Scheduling and worker management still depend on the Codex client.
+This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite, validates dependencies after a restart and checks evidence against a specific build. On Windows, an optional dispatcher can run read-only reviews in dedicated Codex chats under CPU and memory limits.
 
-[Local workflow](#run-a-local-shift) · [Research (Russian)](docs/research/next/README.md) · [Delivery plan (Russian)](docs/local-core.ru.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Delivery plan (Russian)](docs/local-core.ru.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -94,6 +94,14 @@ Two processes compete for one task. The winning attempt fails, the coordinator r
 | Import a saved Codex App Server notification or identify a clean Git commit | [Codex and Git checks](docs/integrations/codex-git.md) |
 
 Keep the database and trusted evidence outside the worker's write scope. The ledger records actions you take. Its recommendations do not start jobs, reserve hardware or stop processes. For one-off work you can use the checker below without creating a database.
+
+## Run background reviews on Windows
+
+Follow the [PowerShell walkthrough](skills/autshift/references/dispatcher.md) to submit an approved task and start the dispatcher. It processes one turn at a time through the native Codex App Server. You can steer an active turn, interrupt it or continue the latest completed chat. A lost connection requires reconciliation before a retry. Completed answers still need independent review.
+
+The defaults are 25% CPU and 2048 MiB of committed memory for the local worker tree. Jobs use the signed-in ChatGPT account. The first queue operation upgrades the ledger to schema 2. Back up an existing idle ledger before use. Scheduling and timed reports remain separate.
+
+The [opt-in live test](tests/live_dispatch.py) sends two source reviews to Codex and interrupts a follow-up. The regular unit suite runs offline. See [measurements and results in Russian](docs/dispatcher.ru.md).
 
 ## Verify a handoff
 

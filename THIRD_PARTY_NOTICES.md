@@ -11,7 +11,8 @@ AutShift builds on the [original project at 2a6f208](https://github.com/Dakstar-
 | [Git](https://github.com/git/git/blob/v2.51.0/COPYING) | Optional clean checkout identification through the Git CLI, tested with 2.51.0. Git is GPL-2.0-only with separate terms for some files | Installed separately. No Git sources or executables are distributed |
 | [psutil](https://pypi.org/project/psutil/7.1.0/) | Optional CPU and memory measurements. The reviewed installation was 7.1.0, BSD-3-Clause. Copyright (c) 2009, Jay Loden, Dave Daeschler, Giampaolo Rodola | Installed separately. The skill does not pin or bundle it |
 | [NVIDIA System Management Interface](https://docs.nvidia.com/deploy/nvidia-smi/) | Optional local query when the user requests NVIDIA measurements | Provided by the user's environment under NVIDIA's terms |
-| [Codex](https://github.com/openai/codex) | Host for the skill | Supplied separately. Access to hosted services is subject to their own terms |
+| [Codex](https://github.com/openai/codex) | Host for the skill and optional [App Server](https://learn.chatgpt.com/docs/app-server) stdio integration tested with CLI 0.147.0 | Supplied separately. Access to hosted services is subject to their own terms |
+| [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) and Windows Script Host | Optional [background dispatch and process limits](skills/autshift/references/dispatcher.md) | OS components, installed separately. No Windows binaries or SDK headers are bundled |
 
 ## Data formats and design references
 

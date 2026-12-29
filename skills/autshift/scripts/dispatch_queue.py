@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Durable, explicit Codex jobs. Never hold a SQLite transaction across an RPC."""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+
+import ledger
+import verify
+
+
+DDL = (
+    """CREATE TABLE dispatcher (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), cwd TEXT NOT NULL,
+        token TEXT, pid INTEGER, shutdown INTEGER NOT NULL DEFAULT 0, error TEXT
+    )""",
+    """CREATE TABLE dispatch_jobs (
+        seq INTEGER PRIMARY KEY,
+        attempt TEXT NOT NULL UNIQUE REFERENCES attempts(id),
+        prompt TEXT, candidate TEXT, resume_from TEXT REFERENCES dispatch_jobs(attempt),
+        state TEXT NOT NULL CHECK(state IN ('queued','starting','running','uncertain',
+                                           'completed','interrupted','failed','cancelled')),
+        thread TEXT, model TEXT, control TEXT, delivery TEXT, limits TEXT, answer TEXT, error TEXT
+    )""",
+    """CREATE UNIQUE INDEX one_active_worker ON dispatch_jobs((1))
+       WHERE state IN ('starting','running','uncertain')""",
+)
+
+
+@contextmanager
+def exclusive(path):
+    """Hold an OS file lock for the service lifetime. A process exit releases it."""
+    # The local database and its directory are trusted. Never delete or replace a live lock.
+    path = path.resolve(strict=True)
+    if path.stat().st_nlink != 1:
+        raise ValueError("use a ledger without hard links")
+    with Path(str(path) + ".dispatch.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ledger.Conflict("dispatcher lock unavailable") from None
+        yield
+
+
+def setup(store, cwd):
+    """Upgrade on explicit use only. Bind each queue to one operator-approved checkout."""
+    db = store.db
+    if db.execute("PRAGMA user_version").fetchone()[0] == ledger.SCHEMA:
+        for stmt in DDL:
+            db.execute(stmt)
+        db.execute("INSERT INTO dispatcher(singleton,cwd) VALUES (1,?)", (str(cwd),))
+        db.execute(f"PRAGMA user_version={ledger.DISPATCH_SCHEMA}")
+    if Path(service(store)["cwd"]) != cwd:
+        raise ledger.Conflict("ledger bound to a different working directory")
+
+
+def service(store):
+    if store.db.execute("PRAGMA user_version").fetchone()[0] != ledger.DISPATCH_SCHEMA:
+        raise ledger.Conflict("queue not initialized; submit a task or start the dispatcher")
+    return store.db.execute("SELECT * FROM dispatcher WHERE singleton=1").fetchone()
+
+
+def job(store, attempt):
+    service(store)
+    row = store.db.execute(
+        """SELECT j.*,a.turn,a.task,a.plan FROM dispatch_jobs j
+           JOIN attempts a ON a.id=j.attempt WHERE j.attempt=?""", (attempt,)
+    ).fetchone()
+    if not row:
+        raise ledger.Conflict("unknown queued attempt")
+    return row
+
+
+def submit(store, task, version, attempt, candidate, prompt, resume_from=None, model=None):
+    service(store)
+    if candidate is not None:
+        verify.identifier(candidate, "candidate")
+    if model is not None:
+        verify.identifier(model, "model")
+    if resume_from is not None:
+        parent = previous(store, resume_from)
+        model = model or parent["model"]
+    claimed = store.claim(task, version, "codex", attempt, candidate)
+    store.db.execute(
+        """INSERT INTO dispatch_jobs(attempt,prompt,candidate,resume_from,model,state)
+           VALUES(?,?,?,?,?,'queued')""", (attempt, prompt, candidate, resume_from, model))
+    store.log("enqueue", attempt, resume_from=resume_from, candidate=candidate)
+    return {"state": "queued", "assignment": claimed["assignment"]}
+
+
+def previous(store, attempt):
+    row = job(store, attempt)
+    current = store.current(attempt)
+    if (row["state"] != "completed" or not row["thread"] or not row["turn"]
+            or current["stopped"] or current["state"] not in ("review", "verified")):
+        raise ledger.Conflict("resume requires a completed job in this queue")
+    if store.db.execute("SELECT 1 FROM attempts WHERE thread=? AND state='running'",
+                        (row["thread"],)).fetchone():
+        raise ledger.Conflict("chat already in use")
+    last = store.db.execute(
+        "SELECT attempt FROM dispatch_jobs WHERE thread=? ORDER BY seq DESC LIMIT 1",
+        (row["thread"],)).fetchone()
+    if last["attempt"] != attempt:
+        raise ledger.Conflict("resume requires the last completed turn in this chat")
+    return row
+
+
+def reserve(store, token):
+    if store.db.execute(
+        "SELECT 1 FROM dispatch_jobs WHERE state IN ('starting','running','uncertain')"
+    ).fetchone():
+        raise ledger.Conflict("recover the unresolved attempt before restarting")
+    store.db.execute("UPDATE dispatcher SET token=?,pid=NULL,shutdown=0,error=NULL", (token,))
+
+
+def begin(store, token):
+    info = service(store)
+    if info["token"] != token or info["shutdown"] or info["pid"] is not None:
+        raise ledger.Conflict("dispatcher startup cancelled or superseded")
+    store.db.execute("UPDATE dispatcher SET pid=?", (os.getpid(),))
+    store.log("dispatcher_start", pid=os.getpid())
+
+
+def take(store, token, cpu_percent, memory_mib):
+    info = service(store)
+    if info["token"] != token or info["shutdown"]:
+        return "shutdown"
+    row = store.db.execute(
+        "SELECT * FROM dispatch_jobs WHERE state='queued' ORDER BY seq LIMIT 1").fetchone()
+    if not row:
+        return None
+    attempt = row["attempt"]
+    current = store.current(attempt)
+    if current["state"] != "assigned":
+        raise ledger.Conflict("assignment changed")
+    task = current["task"]
+    store.check_dependencies(task, row["candidate"])
+    need = store.tasks()[task]["resources"]
+    if "disk_mib" in need or "vram_mib" in need:
+        raise ledger.Conflict("disk or GPU requirements require manual dispatch")
+    if (need.get("memory_mib", 0) > memory_mib
+            or need.get("cpu", 0) * 100 > cpu_percent * (os.cpu_count() or 1)):
+        raise ledger.Conflict("configured caps are below the declared task requirements")
+    parent = previous(store, row["resume_from"]) if row["resume_from"] else None
+    store.db.execute("UPDATE dispatch_jobs SET state='starting' WHERE attempt=?", (attempt,))
+    store.log("dispatch", attempt, cpu_percent=cpu_percent, memory_mib=memory_mib)
+    return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
+            "thread": parent["thread"] if parent else None,
+            "turn": parent["turn"] if parent else None}
+
+
+def opened(store, attempt, thread, limits, model):
+    verify.identifier(thread, "thread")
+    row = job(store, attempt)
+    if row["state"] != "starting":
+        raise ledger.Conflict("job no longer starting")
+    if row["resume_from"]:
+        if previous(store, row["resume_from"])["thread"] != thread:
+            raise ledger.Conflict("unexpected chat")
+    elif store.db.execute("SELECT 1 FROM attempts WHERE thread=?", (thread,)).fetchone():
+        raise ledger.Conflict("expected a fresh chat")
+    store.db.execute("UPDATE dispatch_jobs SET thread=?,limits=?,model=? WHERE attempt=?",
+                     (thread, ledger.encode(limits), model, attempt))
+    store.log("worker_open", attempt, thread=thread, limits=limits, model=model)
+    if row["control"]:
+        cancel(store, attempt)
+        return False
+    return True
+
+
+def bind(store, attempt, thread, turn):
+    row = job(store, attempt)
+    if row["state"] != "starting" or row["thread"] != thread:
+        raise ledger.Conflict("unexpected worker")
+    store.start(attempt, thread, turn, dispatched=True)
+    store.db.execute("UPDATE dispatch_jobs SET state='running',prompt=NULL WHERE attempt=?",
+                     (attempt,))
+
+
+def finish(store, attempt, thread, turn, outcome, text, error=None):
+    store.finish(attempt, outcome, thread, turn, dispatched=True)
+    store.db.execute("""UPDATE dispatch_jobs SET state=?,answer=?,error=?,control=NULL,
+                        delivery=CASE WHEN control IS NULL THEN delivery ELSE 'unconfirmed' END
+                        WHERE attempt=?""", (outcome, text, error, attempt))
+    if outcome == "failed":
+        store.db.execute("UPDATE dispatcher SET shutdown=1,error=?", (error or "turn failed",))
+
+
+def uncertain(store, attempt, error):
+    store.db.execute(
+        """UPDATE dispatch_jobs SET state='uncertain',error=? WHERE attempt=?
+           AND state IN ('starting','running')""", (error, attempt))
+    store.log("dispatch_uncertain", attempt, error=error)
+
+
+def cancel(store, attempt):
+    store.db.execute(
+        """UPDATE dispatch_jobs SET state='cancelled',prompt=NULL,control=NULL,
+           delivery=CASE WHEN control IS NULL THEN delivery ELSE 'cancelled' END WHERE attempt=?""",
+        (attempt,))
+    store.stop(attempt)
+
+
+def request(store, attempt, instruction=None):
+    row = job(store, attempt)
+    if row["state"] == "queued" and instruction is None:
+        cancel(store, attempt)
+        return {"state": "cancelled"}
+    if row["state"] != "running" and not (row["state"] == "starting" and instruction is None):
+        raise ledger.Conflict("expected an active turn")
+    if row["delivery"] == "interrupt_ack" or row["control"]:
+        raise ledger.Conflict("control already pending")
+    control = {"steer": instruction} if instruction is not None else "interrupt"
+    store.db.execute("UPDATE dispatch_jobs SET control=?,delivery='pending' WHERE attempt=?",
+                     (ledger.encode(control), attempt))
+    store.log("steer_requested" if instruction is not None else "interrupt_requested", attempt)
+    return {"state": "requested"}
+
+
+def consume(path, attempt):
+    with ledger.session(path, readonly=True) as store:
+        if job(store, attempt)["delivery"] != "pending":
+            return None
+    with ledger.session(path) as store:
+        row = job(store, attempt)
+        if row["delivery"] != "pending":
+            return None
+        store.db.execute("UPDATE dispatch_jobs SET delivery='sending' WHERE attempt=?", (attempt,))
+        return json.loads(row["control"])
+
+
+def acknowledge(path, attempt, action):
+    with ledger.session(path) as store:
+        row = job(store, attempt)
+        expected = "interrupt" if row["control"] == ledger.encode("interrupt") else "steer"
+        if row["delivery"] != "sending" or action != expected:
+            raise ledger.Conflict("mismatched control acknowledgement")
+        store.db.execute("UPDATE dispatch_jobs SET control=NULL,delivery=? WHERE attempt=?",
+                         (action + "_ack", attempt))
+        store.log(action + "_ack", attempt)
+
+
+def recover(store, attempt):
+    row = job(store, attempt)
+    if row["state"] not in ("starting", "running", "uncertain"):
+        raise ledger.Conflict("expected an unresolved job")
+    cancel(store, attempt)
+    store.db.execute("UPDATE dispatcher SET pid=NULL,shutdown=1")
+    store.log("dispatch_recovered", attempt)
+    return {"attempt": attempt, "state": "cancelled"}
+
+
+def show(store, attempt=None):
+    info = service(store)
+    if attempt is not None:
+        row = job(store, attempt)
+        data = {k: row[k] for k in ("attempt", "plan", "task", "state", "thread", "turn",
+                                    "resume_from", "answer", "error", "delivery", "model")}
+        data["limits"] = json.loads(row["limits"]) if row["limits"] else None
+        return data
+    rows = store.db.execute(
+        """SELECT j.attempt,a.task,j.state,j.error,j.thread,a.turn,j.delivery
+           FROM dispatch_jobs j JOIN attempts a ON a.id=j.attempt
+           WHERE a.plan=? ORDER BY j.seq""", (store.version,))
+    return {"pid": info["pid"], "draining": bool(info["shutdown"]), "error": info["error"],
+            "jobs": [dict(row) for row in rows]}

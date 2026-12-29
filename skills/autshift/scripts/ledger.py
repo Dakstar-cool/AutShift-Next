@@ -15,6 +15,7 @@ import verify
 # A database belongs to one project and one coordinating authority.
 APPLICATION_ID = 0x41534846  # ASHF
 SCHEMA = 1
+DISPATCH_SCHEMA = 2  # Opt in on first queue use. Older clients must not race a worker.
 DDL = (
     "CREATE TABLE plans (version INTEGER PRIMARY KEY, body TEXT NOT NULL)",
     """CREATE TABLE attempts (
@@ -69,7 +70,7 @@ def session(path: Path, *, initialize=False, readonly=False):
             db.execute(f"PRAGMA application_id={APPLICATION_ID}")
             db.execute(f"PRAGMA user_version={SCHEMA}")
         elif (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-              or db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA):
+              or db.execute("PRAGMA user_version").fetchone()[0] not in (SCHEMA, DISPATCH_SCHEMA)):
             raise ValueError("unknown ledger or unsupported schema version")
         yield Ledger(db)
         db.commit()
@@ -232,13 +233,27 @@ class Ledger:
         self.check_dependencies(task, candidate)
         return self.assign(task, owner, attempt)
 
-    def start(self, attempt, thread=None, turn=None):
+    def check_manual(self, attempt):
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == DISPATCH_SCHEMA:
+            if self.db.execute(
+                """SELECT 1 FROM dispatch_jobs WHERE attempt=? AND
+                   state IN ('queued','starting','running','uncertain')""", (attempt,)
+            ).fetchone():
+                raise Conflict("dispatcher owns this attempt; interrupt or recover it first")
+
+    def start(self, attempt, thread=None, turn=None, *, dispatched=False):
+        if not dispatched:
+            self.check_manual(attempt)
         row = self.current(attempt)
         if (thread is None) != (turn is None):
             raise ValueError("provide both thread and turn, or neither")
         if thread is not None:
             verify.identifier(thread, "thread")
             verify.identifier(turn, "turn")
+            if (not dispatched
+                    and self.db.execute("PRAGMA user_version").fetchone()[0] == DISPATCH_SCHEMA
+                    and self.db.execute("SELECT 1 FROM dispatch_jobs WHERE thread=?", (thread,)).fetchone()):
+                raise Conflict("chat belongs to the dispatcher")
         if row["state"] == "running" and (thread, turn) == (row["thread"], row["turn"]):
             return self.describe(row)
         if row["state"] != "assigned":
@@ -251,7 +266,9 @@ class Ledger:
         self.log("start", attempt, thread=thread, turn=turn)
         return self.describe(self.current(attempt))
 
-    def finish(self, attempt, outcome, thread=None, turn=None):
+    def finish(self, attempt, outcome, thread=None, turn=None, *, dispatched=False):
+        if not dispatched:
+            self.check_manual(attempt)
         row = self.current(attempt)
         if (row["thread"], row["turn"]) != (thread, turn):
             raise Conflict("expected the bound source for this attempt")
@@ -268,6 +285,7 @@ class Ledger:
 
     def stop(self, attempt):
         """Caller has confirmed that the writer stopped. No OS signal is sent."""
+        self.check_manual(attempt)
         row = self.current(attempt)
         if row["state"] == "verified" or row["stopped"]:
             raise Conflict("only outstanding work may be stopped")

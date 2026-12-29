@@ -95,6 +95,8 @@ Use only levels supported by both the model and the tool. If the desired level i
 
 ## Start workers
 
+On Windows, the [background dispatcher](references/dispatcher.md) can handle explicitly authorized read-only Codex briefs under local CPU and memory caps. Use it when the user requests this mode and the approved plan, trusted checkout and account allow it. Submit each task once through the queue. Do not duplicate it with a manual claim or a desktop chat. Use the dispatcher's status and recovery steps for these workers. For regular interactive chats, follow the steps below.
+
 1. Assign each new chat its task in the first message. In Codex, use `create_thread` with the target project and checkout, a clear title, `prompt`, `model`, and `thinking`. Use exact identifiers from the available list. Set `speed` only at the user's explicit request.
 2. Provide the plan item, worker role, communication language, constraints, base version, files in scope, any deadline, and acceptance criteria. Request the result, verification evidence, and blockers. Keep chat creation and scheduling with the coordinator. Omit the shift launch command from worker prompts.
 3. Record each chat ID. Check the actual project, model, and reasoning level against available metadata. If creation returns an uncertain result, check the chat list before retrying. Resume the same shift on repeated invocation. Observe the tool's requirements for explicit user permission to send new messages to existing chats.
