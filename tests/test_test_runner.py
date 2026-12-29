@@ -60,7 +60,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_all_paths_are_checked_before_the_first_launch(self):
         self.save(PASS)
-        with patch.object(runner.winjob, "limited_process") as start:
+        with patch.object(runner.process_host, "limited_process") as start:
             self.assertEqual(self.check(FIRST, SECOND), {
                 "passed": False, "reason": "missing", "count": 0, "skipped": 0,
             })
@@ -79,7 +79,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_launch_errors_are_redacted_and_no_unbounded_fallback(self):
         self.save(PASS)
-        with patch.object(runner.winjob, "limited_process", side_effect=OSError("private detail")):
+        with patch.object(runner.process_host, "limited_process", side_effect=OSError("private detail")):
             self.assertEqual(self.check(), {
                 "passed": False, "count": 0, "skipped": 0, "reason": "runner_error",
             })
@@ -90,7 +90,6 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(limits=limits), self.assertRaises(ValueError):
                 runner.run(self.root, [FIRST], *limits)
 
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows jobs")
     def test_selected_files_only_and_large_binary_output(self):
         self.save(PASS + """
     def test_noise(self):
@@ -112,7 +111,6 @@ class SelectionTests(unittest.TestCase):
         })
         self.assertFalse(list(self.root.rglob("*.pyc")))
 
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows jobs")
     def test_empty_or_all_skipped_file_cannot_hide_behind_another_pass(self):
         self.save(PASS)
         for body, reason in [
@@ -130,7 +128,6 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
                 self.assertNotIn("private detail", json.dumps(result))
 
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows jobs")
     def test_failures_crashes_and_forged_stdout(self):
         for body, reason in [
             (PASS + "        self.fail('private detail')\n", "test_failed"),
@@ -146,7 +143,6 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
                 self.assertNotIn("private detail", json.dumps(result))
 
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows jobs")
     def test_timeout_stops_before_next_file(self):
         self.save("import time\ntime.sleep(30)\n")
         self.save("from pathlib import Path\nPath('unexpected').touch()\n", SECOND)

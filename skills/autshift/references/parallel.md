@@ -1,12 +1,12 @@
-# Parallel edits and integration on Windows
+# Parallel edits and integration
 
-Use this workflow for an approved code change in a trusted, clean local Git checkout. It extends the [Windows dispatcher](dispatcher.md) and [ledger](ledger.md). One worker gets one new Codex thread, one detached worktree and one test batch. The original checkout stays on its current branch. Integration creates a separate local branch after a second test run.
+Use this workflow for an approved code change in a trusted, clean local Git checkout. It extends the [dispatcher](dispatcher.md) and [ledger](ledger.md). One worker gets one new Codex thread, one detached worktree and one test batch. The original checkout stays on its current branch. Integration creates a separate local branch after a second test run.
 
 ## Decide whether to run
 
-- Use a dedicated checkout, local NTFS storage, Python 3.12+, Git, a trusted native `codex.exe` and ChatGPT sign-in. Make sure the account permits the number of concurrent turns. The normal account allowance applies.
+- Use a dedicated checkout, local storage, Python 3.12+, Git, trusted Codex and ChatGPT sign-in. These PowerShell examples use Windows. For Linux and macOS see [portable mode](portable.md). Make sure the account permits the number of concurrent turns. The normal account allowance applies.
 - Review each brief and file list. The edit worker requests workspace write access in its own directory, disables sandbox network access and declines approval requests. The file list controls which changes the coordinator can snapshot. It does **not** prevent the worker from changing another file inside that worktree.
-- Approve test execution explicitly. The coordinator runs the selected Python tests, including any approved changes to them and the code they import, with **your local user privileges**. The Windows job restricts CPU, committed memory and lifetime. It does not sandbox files, network access or credentials. Use only trusted code and a suitable isolated account or machine. Git worktrees share repository metadata. Keep other writers away.
+- Approve test execution explicitly. The coordinator runs the selected builds and tests, including any approved changes to them and the code they import, with **your local user privileges**. The Windows job restricts CPU, committed memory and lifetime. It does not sandbox files, network access or credentials. Use only trusted code and a suitable isolated account or machine. Git worktrees share repository metadata. Keep other writers away.
 - Keep the skill installation, private database, brief files and evidence outside the target checkout. Use a short path with space for one checkout per attempt and one per integration. Do not copy a live ledger or use directory links. Stop an older dispatcher and back up the idle database. The first `submit-edit`, `--allow-edits` or `--jobs` above 1 upgrades the ledger to schema 3. Read-only single-slot use still works with schema 2.
 - Use ordinary files. The Git adapter rejects symlinks, submodules, custom merge drivers, configured content filters, hidden index entries and unsafe paths. The snapshot also rejects extra untracked files, even ignored ones. Keep build artifacts outside the checkout.
 - Review-only work still uses `submit`. To run several independent reviews use `--jobs 2` without `--allow-edits`. An editing chat cannot be resumed or attached as a read-only worker. A new edit requires its own attempt and worktree.
@@ -20,7 +20,7 @@ uv run --offline --python 3.12 python -I -B $worker --db $db submit-edit --cwd $
 uv run --offline --python 3.12 python -I -B $worker --db $db submit-edit --cwd $repo --plan 1 --task metrics --attempt m1 --prompt-file $metricsBrief --allow-file src/metrics.py --allow-file tests/test_metrics.py --test tests/test_metrics.py
 ~~~
 
-Each submission pins the current clean HEAD and checks prerequisites on that commit. Relative paths use forward slashes. Repeat `--allow-file` up to 64 times. Each `--test` selects one exact unittest file under `tests/` named `test_*.py`, with no glob or command arguments. Test files can be outside the editable list. There must be 1–16 distinct test files per batch, including the combined batch. The coordinator accepts a visible `--model` or uses the account catalog default.
+Each submission pins the current clean HEAD and checks prerequisites on that commit. Relative paths use forward slashes. Repeat `--allow-file` up to 64 times. Select a [check profile](portable.md) using `--check` or keep the legacy `--test tests/test_name.py` syntax. Test files can be outside the editable list. There must be 1–16 distinct checks per batch, including the combined batch. The coordinator accepts a visible `--model` or uses the account catalog default.
 
 ## Start and observe
 
@@ -31,9 +31,9 @@ uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt p1
 uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt m1
 ~~~
 
-`start` uses the hidden WScript launcher. `serve` runs in the current console. The default is one slot. Choose 1–8 slots. CPU and memory are totals divided equally among all configured slots, rounded down, even when some slots are idle. Here each slot receives 20% CPU and 1024 MiB. A slot runs its Codex process tree and then its test processes under the same caps. The dispatcher and its Git bookkeeping run outside those jobs. A slot remains occupied through testing. The turn and the test batch each have their own timeout.
+`start` launches Python directly in the background. `serve` runs in the current console. The default is one slot. Choose 1–8 slots. CPU and memory are totals divided equally among all configured slots, rounded down, even when some slots are idle. Here each slot receives 20% CPU and 1024 MiB. A slot runs its Codex process tree and then its test processes under the same Windows caps. The dispatcher and its Git bookkeeping run outside those jobs. A slot remains occupied through testing. The turn and the test batch each have their own timeout.
 
-A successful turn is only the first step. AutShift verifies the worktree identity, detached HEAD, index and actual changes. The worker must leave unstaged, nonempty changes. A validated snapshot is committed locally and recorded before the coordinator runs the tests. Each test file must include a passing case. Failing, empty, missing or entirely skipped files stop promotion. The dispatcher drains on a failed check. Existing active peers may finish.
+A successful turn is only the first step. AutShift verifies the worktree identity, detached HEAD, index and actual changes. The worker must leave unstaged, nonempty changes. A validated snapshot is committed locally and recorded before the coordinator runs the tests. Each profile must include a passing case. Failing, empty, missing or entirely skipped files stop promotion. The dispatcher drains on a failed check. Existing active peers may finish.
 
 Inspect `edit.stage`, `edit.error`, `edit.snapshot`, `edit.files` and `edit.checks`. A completed chat with a rejected patch is ineligible for integration. Inspect the snapshot diff and confirm the tests exercise the requested behavior. Use `shutdown` to drain active jobs and keep pending work queued. Wait for `status.active` to become false before integrating.
 

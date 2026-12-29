@@ -183,7 +183,7 @@ class _Worker:
 
 
 @contextmanager
-def limited_process(argv, cwd, cpu_percent, memory_mib):
+def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
     """Run an absolute .exe under verified caps or fail before worker code runs."""
     if os.name != "nt":
         raise OSError("Windows Job Objects require Windows")
@@ -195,6 +195,8 @@ def limited_process(argv, cwd, cpu_percent, memory_mib):
         raise ValueError("cpu_percent must be an integer from 1 to 100")
     if type(memory_mib) is not int or not 1 <= memory_mib <= SIZE(-1).value >> 20:
         raise ValueError("memory_mib must be a positive representable integer")
+    if type(merge_stderr) is not bool:
+        raise ValueError("merge_stderr must be boolean")
     directory = str(Path(cwd).resolve(strict=True))
     api, info = _kernel(), _Info()
     with ExitStack() as parent:
@@ -210,8 +212,10 @@ def limited_process(argv, cwd, cpu_percent, memory_mib):
                 read_fd, write_fd = os.pipe()
                 stdout = parent.enter_context(os.fdopen(read_fd, "rb"))
                 worker_out = child.enter_context(os.fdopen(write_fd, "wb"))
-                null = child.enter_context(open(os.devnull, "wb"))
-                _create(api, job, info, argv, directory, (worker_in, worker_out, null))
+                # The inherited HANDLE_LIST must contain three distinct handles.
+                error = child.enter_context(os.fdopen(os.dup(write_fd), "wb") if merge_stderr
+                                            else open(os.devnull, "wb"))
+                _create(api, job, info, argv, directory, (worker_in, worker_out, error))
             limits = _verify(api, job, info.process, cpu_percent, memory_mib)
             proc = _Worker(api, info, argv, stdin, stdout, limits)
             if api.ResumeThread(info.thread) != 1:

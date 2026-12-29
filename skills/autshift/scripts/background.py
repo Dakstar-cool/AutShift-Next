@@ -1,30 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch one installed Windows dispatcher. The returned host relays its exit code."""
+"""Launch one installed dispatcher without a Windows console or in a new POSIX session."""
 
-import ctypes
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
-import time
-
-
-def _wscript():
-    # Neither PATH nor an environment-supplied SystemRoot selects the interpreter.
-    directory = ctypes.create_unicode_buffer(32768)
-    size = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW(
-        directory, len(directory)
-    )
-    if not 0 < size < len(directory):
-        raise OSError("cannot locate the Windows system directory")
-    return Path(directory.value) / "wscript.exe"
 
 
 def _check_path(value):
-    # WScript.Shell.Run expands %variables% even inside double quotes.
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z]:[\\/][^%":<>|?*\x00-\x1f]*', value):
         raise ValueError("expected an absolute local path without expansion or special characters")
 
@@ -43,7 +27,31 @@ def _path(value, *, directory=False, name=None):
     return str(path)
 
 
-def _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False):
+def _check_posix_path(value):
+    if (not isinstance(value, (str, Path)) or not Path(value).is_absolute()
+            or str(value).startswith("//") or re.search(r"[\x00-\x1f\x7f]", str(value))):
+        raise ValueError("expected an absolute local path without control characters")
+
+
+def _posix_path(value, *, directory=False, codex=False):
+    _check_posix_path(value)
+    raw = Path(value)
+    try:
+        path = raw.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError("cannot resolve a required dispatcher path") from None
+    _check_posix_path(path)
+    if not (path.is_dir() if directory else path.is_file()):
+        raise ValueError("unexpected dispatcher path type")
+    # npm commonly links bin/codex to the executable JavaScript shim.
+    if codex and (raw.name not in ("codex", "codex.js") or path.name not in ("codex", "codex.js")
+                  or not os.access(path, os.X_OK)):
+        raise ValueError("expected the installed executable codex or codex.js")
+    return str(path)
+
+
+def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
+               *, portable=False):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -55,55 +63,44 @@ def _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs
     if allow_edits:
         extra.append("--allow-edits")
     script = Path(__file__).resolve().with_name("dispatcher.py")
-    return subprocess.list2cmdline([
-        _path(sys.executable), "-I", "-B", _path(str(script)),
-        "--db", _path(db), "serve", "--codex", _path(codex, name="codex.exe"),
-        "--cwd", _path(cwd, directory=True), "--cpu-percent", str(cpu_percent),
+    if portable:
+        extra.append("--portable")
+        path = _posix_path
+        executable = _posix_path(codex, codex=True)
+    else:
+        path = _path
+        executable = _path(codex, name="codex.exe")
+    interpreter = path(sys.executable)
+    # Resolving a venv's bin/python link would lose its installed test tools.
+    return [
+        sys.executable if portable else interpreter, "-I", "-B", path(str(script)),
+        "--db", path(db), "serve", "--codex", executable,
+        "--cwd", path(cwd, directory=True), "--cpu-percent", str(cpu_percent),
         "--memory-mib", str(memory_mib), "--timeout", str(timeout),
         "--idle", str(idle), "--token", token, *extra,
-    ])
+    ]
 
 
-def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False):
-    """Wait only for WSH to load the one-use script, never for dispatcher readiness."""
-    if os.name != "nt":
-        raise OSError("background dispatch requires Windows")
-    command = _command(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs, allow_edits)
-    host = _wscript()
-    root = _path(tempfile.gettempdir(), directory=True)
-    with tempfile.TemporaryDirectory(prefix="autshift-", dir=root) as folder:
-        script = Path(folder) / "launch.js"
-        # ASCII JSON escapes Unicode and backslashes as a single JScript literal.
-        # Remove it before starting the child. No command or flags come from WSH arguments.
-        script.write_text(
-            "try {\n"
-            '  var shell = new ActiveXObject("WScript.Shell");\n'
-            f"  var command = {json.dumps(command, ensure_ascii=True)};\n"
-            '  new ActiveXObject("Scripting.FileSystemObject").DeleteFile(WScript.ScriptFullName);\n'
-            "  WScript.Quit(shell.Run(command, 0, true));\n"
-            "} catch (error) { WScript.Quit(127); }\n",
-            encoding="ascii",
-        )
+def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
+           portable=False):
+    """Return the dispatcher process. The caller verifies readiness against the ledger token."""
+    if type(portable) is not bool:
+        raise ValueError("invalid portable option")
+    if portable:
+        if os.name != "posix" or sys.platform not in ("linux", "darwin"):
+            raise OSError("portable background dispatch requires Linux or macOS")
+        options = {"start_new_session": True}
+    elif os.name == "nt":
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
-        process = subprocess.Popen(
-            [str(host), "//B", "//NoLogo", "//E:JScript", str(script)],
-            cwd=host.parent, shell=False, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        deadline = time.monotonic() + 5
-        while script.exists() and process.poll() is None:
-            if time.monotonic() >= deadline:
-                # Whichever side removes the script owns the decision to launch.
-                try:
-                    script.unlink()
-                except FileNotFoundError:
-                    break
-                # Only this not-yet-started host is ours to stop.
-                process.terminate()
-                process.wait(timeout=5)
-                raise TimeoutError("Windows Script Host did not load the dispatcher launcher")
-            time.sleep(0.01)
-        return process
+        options = {"startupinfo": startup, "creationflags": subprocess.CREATE_NO_WINDOW}
+    else:
+        raise OSError("background dispatch requires Windows or explicit --portable on Linux or macOS")
+    argv = _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token,
+                      jobs, allow_edits, portable=portable)
+    return subprocess.Popen(
+        argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **options,
+    )

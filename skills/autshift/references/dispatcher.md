@@ -1,10 +1,10 @@
-# Background Codex workers on Windows
+# Background Codex workers
 
 This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For multiple slots, code changes and joint testing, see [parallel edits and integration](parallel.md).
 
 ## Before the first job
 
-- Use local Windows 10+ with Windows Script Host for background mode, Python 3.12+ with SQLite, and the trusted native `codex.exe` with App Server support. Tested with Codex CLI 0.147.0. Use a signed-in ChatGPT account with available capacity. The adapter rejects API-key authentication and other providers. Turns use the account's normal allowance.
+- Use Python 3.12+ with SQLite and a trusted Codex CLI with App Server support. This example uses Windows 10+ and native `codex.exe`. For Linux and macOS, review [the portable mode and limits](portable.md) first. Tested with Codex CLI 0.147.0. Use a signed-in ChatGPT account with available capacity. The adapter rejects API-key authentication and other providers. Turns use the account's normal allowance.
 - Use one private local directory for the ledger, lock file and prompts. Keep it outside an isolated, trusted checkout. Protect both directories, the Codex profile and the skill installation from other writers. Do not copy a running database, rename its lock file or use a network, synchronized or shared path. Use the same checkout path for the life of the queue.
 - Review the instructions and configuration in the profile and checkout. Codex may send context to its provider and keep thread history. Read-only mode still allows reading local data and running permitted commands. Keep sensitive files out of reach. Never queue secrets. An answer is untrusted text.
 - The first `submit`, `start` or `serve` opts this ledger into SQLite schema 2. Make a backup of an idle ledger before upgrading. Existing plans, attempts and events stay intact. Old clients reject the new schema. The plan and evidence formats stay at v1.
@@ -38,7 +38,7 @@ uv run --offline --python 3.12 python -I -B $worker --db $db status
 uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt a1
 ~~~
 
-Use `serve` in place of `start` for a foreground run. Background mode creates a one-use local JScript for `wscript.exe //B //NoLogo`. The script starts the installed Python interpreter with fixed arguments, hides the console and relays the exit code. The launcher rejects paths containing percent signs. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW`. POSIX uses a new session. The launcher rejects paths containing percent signs. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
 
 ## Operating the queue
 
@@ -71,6 +71,6 @@ The worker talks to [Codex App Server](https://learn.chatgpt.com/docs/app-server
 
 The [Windows Job Object](../scripts/winjob.py) covers each new App Server process and descendants in that job. The child is created suspended with the job attached. The launcher verifies membership and both limits before resuming the thread. Closing the private job terminates its remaining processes. External services, remote inference, the dispatcher itself, unrelated processes, GPU and disk use are outside the cap.
 
-`--cpu-percent` is a hard cap of 1–100 percent of available processor capacity, relative to any enclosing job. `--memory-mib` limits aggregate committed memory. Neither reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured caps. Tasks with disk or GPU requirements need manual dispatch. The queue stops on unsupported controls instead of launching without limits.
+On Windows, `--cpu-percent` is a hard cap of 1–100 percent of available processor capacity, relative to any enclosing job. `--memory-mib` limits aggregate committed memory. Neither reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured caps. Tasks with disk or GPU requirements need manual dispatch. The queue stops on unsupported controls instead of launching without limits.
 
 See Microsoft's [process creation attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [CPU rate control](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_cpu_rate_control_information) and [job memory limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information).

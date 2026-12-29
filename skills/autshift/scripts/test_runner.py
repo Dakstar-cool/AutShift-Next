@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run operator-selected unittest files in a trusted, quiescent worktree.
-
-The Windows job bounds CPU, memory and process lifetime. It is not a sandbox.
-Tests and their imports execute with the operator's permissions.
-"""
+"""Run explicit checks in a trusted, quiescent worktree as the operator."""
 
 import importlib.util
 import os
 from pathlib import Path
-import re
 import struct
 import subprocess
 import sys
@@ -18,27 +13,26 @@ import unittest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import winjob
+import build_profiles
+import process_host
 
 
-_PATH = re.compile(r"tests/(?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_-]+\.py")
-_DEVICE = re.compile(r"con|prn|aux|nul|(?:com|lpt)[0-9]", re.I)
 _REASONS = ("passed", "no_tests", "all_skipped", "no_passes", "test_failed", "test_error")
 _FRAME = struct.Struct("<BII")  # reason index, tests run and skips. Never transport test output.
 
 
 def validate_tests(tests: list[str]) -> list[str]:
-    """Only explicit paths. No discovery patterns, module names or command options."""
+    """Validate profiles before reserving work. Preserve legacy path spellings."""
     if not isinstance(tests, list) or not 1 <= len(tests) <= 16:
-        raise ValueError("specify 1 to 16 unittest files")
+        raise ValueError("specify 1 to 16 checks")
     seen = set()
     for name in tests:
-        if (not isinstance(name, str) or not _PATH.fullmatch(name)
-                or any(_DEVICE.fullmatch(part) for part in name.split("/"))):
-            raise ValueError("expected a relative tests/.../test_name.py path")
-        if name.lower() in seen:
-            raise ValueError("duplicate unittest file")
-        seen.add(name.lower())
+        profile = build_profiles.parse(name)
+        key = (profile.kind, tuple(p.casefold() for p in profile.inputs),
+               profile.task.casefold(), profile.selector.casefold())
+        if key in seen:
+            raise ValueError("duplicate check")
+        seen.add(key)
     return list(tests)
 
 
@@ -109,7 +103,7 @@ def _worker(name):
 
 def _one(root, name, cpu_percent, memory_mib, deadline):
     argv = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker", name]
-    with winjob.limited_process(argv, root, cpu_percent, memory_mib) as proc:
+    with process_host.limited_process(argv, root, cpu_percent, memory_mib) as proc:
         proc.stdin.close()
         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
         # A descendant may still hold a pipe open. Do not wait for EOF. Windows
@@ -129,8 +123,8 @@ def _one(root, name, cpu_percent, memory_mib, deadline):
 
 
 def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout: int) -> dict:
-    """Run one private job per file under a shared deadline. Stop at the first failure."""
-    tests = validate_tests(tests)
+    """Run explicit profiles under a shared deadline. Stop at the first failure."""
+    profiles = [build_profiles.parse(name) for name in validate_tests(tests)]
     if (any(type(n) is not int or n <= 0 for n in (cpu_percent, memory_mib, timeout))
             or cpu_percent > 100 or timeout > 86400):
         raise ValueError("invalid test limits")
@@ -143,15 +137,21 @@ def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout:
     try:
         root = cwd.resolve(strict=True)
         # Validate all paths before executing even the first test.
-        for name in tests:
-            if issue := _check_path(root, name):
-                return summary(issue)
-        for name in tests:
-            if issue := _check_path(root, name):
-                return summary(issue)
+        for profile in profiles:
+            for name in profile.inputs:
+                if issue := _check_path(root, name):
+                    return summary(issue)
+        for profile in profiles:
+            for name in profile.inputs:
+                if issue := _check_path(root, name):
+                    return summary(issue)
             if time.monotonic() >= deadline:
                 return summary("timeout")
-            reason, ran, ignored = _one(root, name, cpu_percent, memory_mib, deadline)
+            if profile.kind == "unittest":
+                result = _one(root, profile.inputs[0], cpu_percent, memory_mib, deadline)
+            else:
+                result = build_profiles.run(root, profile, cpu_percent, memory_mib, deadline)
+            reason, ran, ignored = result
             count += ran
             skipped += ignored
             if time.monotonic() > deadline:
@@ -168,7 +168,10 @@ def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout:
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] != "--worker":
         sys.exit(2)
-    selected = validate_tests([sys.argv[2]])[0]
+    profile = build_profiles.parse(sys.argv[2])
+    if profile.kind != "unittest":
+        sys.exit(2)
+    selected = profile.inputs[0]
     if _check_path(Path.cwd().resolve(strict=True), selected):
         sys.exit(2)
     sys.exit(_worker(selected))

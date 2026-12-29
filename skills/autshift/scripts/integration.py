@@ -51,7 +51,9 @@ def _reserve(args, repo, revision):
             store.check_dependencies(current["task"], revision)
             commits.append(edit["snapshot"])
             tests.extend(json.loads(edit["tests"]))
-        tests = test_runner.validate_tests(list(dict.fromkeys(tests + args.test)))
+        # A legacy path and its explicit unittest alias denote the same check.
+        unique = dict.fromkeys(name.removeprefix("unittest:") for name in tests + args.test)
+        tests = test_runner.validate_tests(list(unique))
         store.db.execute(
             """INSERT INTO integrations(branch,revision,attempts,tests,worktree,stage)
                VALUES(?,?,?,?,?,'building')""",

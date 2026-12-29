@@ -1,6 +1,6 @@
 # Offline Codex and Git checks
 
-For managed turns over a live stdio connection, use the [Windows dispatcher](../../skills/autshift/references/dispatcher.md). The offline procedure below covers externally managed attempts.
+For managed turns over a live stdio connection, use the [dispatcher](../../skills/autshift/references/dispatcher.md). The offline procedure below covers externally managed attempts.
 
 The [source adapters](../../skills/autshift/scripts/sources.py) answer two separate questions. Did the assigned Codex turn end, and which commit is checked out now? Acceptance also requires a worker report and independent, trusted evidence for the same assignment, criteria and candidate.
 

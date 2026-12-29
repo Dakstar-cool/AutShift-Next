@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 
 import sources
 
@@ -83,6 +84,13 @@ def _plain(path):
     path = Path(path).absolute()
     if ".." in path.parts:
         raise ValueError("unsafe worktree location")
+    # macOS temp roots can use these system aliases. Only expand the known
+    # top-level link to its expected target. Still reject links in the project.
+    if sys.platform == "darwin" and path.parts[1:2] in (("var",), ("tmp",)):
+        alias = Path("/", path.parts[1])
+        destination = Path("/private", path.parts[1])
+        if alias.resolve(strict=True) == destination:
+            path = destination / path.relative_to(alias)
     for entry in (*reversed(path.parents), path):
         if entry.is_symlink() or entry.is_junction():
             raise ValueError("linked filesystem paths are unsupported")

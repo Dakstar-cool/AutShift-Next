@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dispatch Codex reviews or explicitly approved Git worktree edits on Windows."""
+"""Dispatch Codex reviews and approved edits, or run trusted checks directly."""
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -20,12 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_queue as queue
 import edit_jobs
 import ledger
+import test_runner
 import worktrees
 
 
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument("--db", type=Path, required=True, help="trusted, local shift.py ledger")
+    p.add_argument("--db", type=Path, help="trusted local shift.py ledger, required except for check")
     sub = p.add_subparsers(dest="action", required=True)
 
     def command(name, help_text, *, attempt=False, prompt=False, cwd=False):
@@ -38,11 +39,25 @@ def cli():
             cmd.add_argument("--prompt-file", type=Path, required=True, help="UTF-8, max 64 KiB")
         return cmd
 
+    def portable(cmd):
+        cmd.add_argument("--portable", action="store_true",
+                         help="required on Linux/macOS: accept process groups without hard CPU or memory limits")
+
     def limits(cmd):
+        portable(cmd)
         cmd.add_argument("--cpu-percent", type=int, default=25, help="total CPU budget across slots")
-        cmd.add_argument("--memory-mib", type=int, default=2048, help="total commit budget across slots")
+        cmd.add_argument("--memory-mib", type=int, default=2048, help="total memory budget across slots")
         cmd.add_argument("--timeout", type=int, default=300, help="seconds per turn or test batch")
 
+    def checks(cmd, *, required=True):
+        cmd.add_argument("--check", "--test", dest="test", metavar="SPEC", action="append",
+                         required=required, default=[],
+                         help="repeat for trusted checks such as tests/test_case.py, pytest:tests/foo.py, "
+                              "node:tests/order.test.mjs, gradle:test, ctest, go or cargo")
+
+    check = command("check", "Run trusted checks as this user without opening a ledger", cwd=True)
+    checks(check)
+    limits(check)
     submit = command("submit", "Claim a read-only task", attempt=True, prompt=True, cwd=True)
     edit = command("submit-edit", "Claim a task in a new Git worktree",
                    attempt=True, prompt=True, cwd=True)
@@ -53,17 +68,18 @@ def cli():
     submit.add_argument("--candidate", help="confirmed build for prerequisites")
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
     edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
-    edit.add_argument("--test", action="append", required=True, help="trusted unittest file, repeatable")
+    checks(edit)
     integrate = command("integrate", "Retest selected edits together and create a local branch")
     integrate.add_argument("--attempt", action="append", required=True)
-    integrate.add_argument("--test", action="append", default=[], help="additional trusted unittest file")
+    checks(integrate, required=False)
     limits(integrate)
     for cmd in (integrate, command("integration", "Read a local integration receipt"),
                 command("recover-integration", "Reconcile a stopped integration with the Git ref")):
         cmd.add_argument("--branch", required=True, help="name below autshift/")
     for action, mode in (("serve", "in this console"), ("start", "in the background")):
-        worker = command(action, f"Process the queue {mode} on Windows", cwd=True)
-        worker.add_argument("--codex", type=Path, required=True, help="absolute path to codex.exe")
+        worker = command(action, f"Process the queue {mode}", cwd=True)
+        worker.add_argument("--codex", type=Path, required=True,
+                            help="absolute path to installed codex.exe, codex or codex.js")
         limits(worker)
         worker.add_argument("--jobs", type=int, default=1, help="1..8 concurrent slots")
         worker.add_argument("--allow-edits", action="store_true",
@@ -81,7 +97,11 @@ def cli():
     retry = command("retry-checks", "Rerun interrupted tests on the same saved snapshot", attempt=True)
     retry.add_argument("--stopped", action="store_true", required=True)
     retry.add_argument("--timeout", type=int, default=300)
-    return p.parse_args()
+    portable(retry)
+    args = p.parse_args()
+    if args.action != "check" and args.db is None:
+        p.error("--db is required except for check")
+    return args
 
 
 def prompt_file(path):
@@ -97,9 +117,25 @@ def prompt_file(path):
     return prompt
 
 
+def check_platform(args):
+    portable = getattr(args, "portable", False)
+    if os.name == "nt":
+        if portable:
+            raise ValueError("--portable is only available on Linux and macOS")
+    elif os.name == "posix" and sys.platform in ("linux", "darwin"):
+        if portable is not True:
+            raise ValueError("Linux and macOS require --portable to accept execution without hard CPU or memory limits")
+    else:
+        raise ValueError("execution requires Windows, Linux or macOS")
+
+
+def execution_result(result):
+    return {**result, "limit_mode": "windows_job" if os.name == "nt" else "portable",
+            "hard_limits": os.name == "nt"}
+
+
 def check_limits(args):
-    if os.name != "nt":
-        raise ValueError("worker execution requires Windows Job Objects")
+    check_platform(args)
     jobs = getattr(args, "jobs", 1)
     if not (1 <= jobs <= 8 and jobs <= args.cpu_percent <= 100
             and jobs <= args.memory_mib <= 2**30 and 1 <= args.timeout <= 86400
@@ -108,14 +144,14 @@ def check_limits(args):
 
 
 def check_worker(args):
+    import background
     check_limits(args)
-    if not args.codex.is_absolute():
-        raise ValueError("provide the absolute path to the native codex.exe")
-    args.codex = args.codex.resolve(strict=True)
-    if not args.codex.is_file() or args.codex.name.lower() != "codex.exe":
-        raise ValueError("expected a trusted codex.exe")
+    if os.name == "nt":
+        args.codex = Path(background._path(str(args.codex), name="codex.exe"))
+    else:
+        args.codex = Path(background._posix_path(args.codex, codex=True))
     if args.codex.is_relative_to(args.cwd):
-        raise ValueError("use an installed codex.exe outside the project")
+        raise ValueError("use an installed Codex executable outside the project")
 
 
 def server_args(exe):
@@ -132,12 +168,12 @@ def server_args(exe):
 def worker(args):
     """Codex merges config layers. Disable each configured MCP server by name."""
     import codex_api
-    import winjob
+    import process_host
 
     argv = server_args(args.codex)
     for retry in (False, True):
-        with winjob.limited_process(argv, str(args.cwd),
-                                    args.cpu_percent, args.memory_mib) as proc:
+        with process_host.limited_process(argv, str(args.cwd),
+                                          args.cpu_percent, args.memory_mib) as proc:
             client = codex_api.Client(proc)
             client.require_chatgpt()
             enabled = client.enabled_servers(args.cwd)
@@ -191,7 +227,7 @@ def execute(args, work):
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                pass  # The private Job Object closes the remaining child tree on scope exit.
+                pass  # The process host cleans up its job or group on scope exit.
         stage = "checks"
         outcome = edit_jobs.check(args, work, result) if work.get("edit") else None
         with ledger.session(args.db) as store:
@@ -275,7 +311,7 @@ def launch(args):
         queue.reserve(store, token)
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
                              args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
-                             args.jobs, args.allow_edits)
+                             args.jobs, args.allow_edits, portable=getattr(args, "portable", False))
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         with ledger.session(args.db, readonly=True) as store:
@@ -290,6 +326,13 @@ def launch(args):
 
 def run(args):
     action = args.action
+    if action == "check":
+        check_limits(args)
+        if not args.cwd.is_dir():
+            raise ValueError("provide a trusted working directory")
+        args.cwd = args.cwd.resolve(strict=True)
+        return execution_result(test_runner.run(args.cwd, args.test, args.cpu_percent,
+                                                args.memory_mib, args.timeout))
     args.db = args.db.resolve(strict=True)
     if hasattr(args, "cwd"):
         args.cwd = args.cwd.resolve(strict=True)
@@ -297,20 +340,22 @@ def run(args):
             raise ValueError("provide a trusted working directory with the ledger outside it")
     if action in ("start", "serve"):
         check_worker(args)
-        return serve(args) if action == "serve" else launch(args)
+        return execution_result(serve(args) if action == "serve" else launch(args))
     if action in ("integrate", "integration", "recover-integration"):
         import integration
         if action == "integrate":
             check_limits(args)
+            return execution_result(integration.run(args))
         return integration.run(args)
     if action == "recover":
         with queue.exclusive(args.db), ledger.session(args.db) as store:
             return queue.recover(store, args.attempt)
     if action == "retry-checks":
-        if os.name != "nt" or not 1 <= args.timeout <= 86400:
-            raise ValueError("use Windows and a timeout of 1..86400 seconds")
+        check_platform(args)
+        if not 1 <= args.timeout <= 86400:
+            raise ValueError("use a timeout of 1..86400 seconds")
         with queue.exclusive(args.db):
-            return edit_jobs.retry(args)
+            return execution_result(edit_jobs.retry(args))
     if action == "status":
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
@@ -365,6 +410,8 @@ def main():
         print("Check ledger, installation, lock and file permissions.", file=sys.stderr)
         return 4
     print(json.dumps(result, sort_keys=True))
+    if args.action == "check":
+        return 0 if result["passed"] else 1
     if args.action == "retry-checks":
         return 0 if result["stage"] == "passed" else 1
     return 1 if args.action == "integrate" and result["stage"] != "integrated" else 0
