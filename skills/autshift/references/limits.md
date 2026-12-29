@@ -71,6 +71,8 @@ python3 -I -B skills/autshift/scripts/mac_guest.py \
 
 The load probe should report `passed: true` together with `hard_limits: true`. It measures three CPU contenders, a single 42 MiB allocation and two simultaneous 42 MiB allocations under an 80 MiB cap. It verifies throttling, kernel OOM events, the death of a separate-session child and removal of each leaf. Run it in a disposable delegation with sufficient headroom. It intentionally triggers a local OOM.
 
+Each CPU worker reports readiness and its measured CPU time through a pipe. The probe checks the sender IDs against the group, samples the group while every worker is still alive and releases the workers together. `accounting_gap_usec` compares the group with the sum of the three workers. The allowed difference is the greater of 25 ms and 10% of group usage. `teardown_cpu_usec` records the cost of exiting after the measurement. Quotas remain active during teardown.
+
 On a trusted host with an existing ChatGPT login the optional review sends the pinned public scheduler source and synthetic inputs to Codex. It checks thread history, two exact decision lists and an unchanged workspace. Normal account usage applies. From the Linux checkout, with the function above, run
 
 ~~~sh

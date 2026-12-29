@@ -10,6 +10,7 @@ import platform
 import re
 import select
 import signal
+import struct
 import sys
 import tempfile
 import time
@@ -28,7 +29,7 @@ CHILDREN = {"cpu": 3, "single": 1, "joint": 2, "session": 1}
 # Two gates. Only fork after confirming the controls. Only start the workload
 # after the parent has observed all the children inside that same cgroup.
 LOAD = r"""
-import os, signal, sys, time
+import os, signal, struct, sys, time
 
 signal.alarm(20)
 mode, count, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -45,6 +46,12 @@ for index in range(count):
     os.close(writer)
     if mode == "session":
         os.setsid()
+    if mode == "cpu":
+        # A fixed-size packet fits in one atomic pipe write. Warm the clock
+        # and packer before starting either side of the accounting window.
+        pid = os.getpid()
+        time.process_time_ns()
+        os.write(1, struct.pack("!QQ", pid, 0))
     if os.read(reader, 1) != b"G":
         os._exit(3)
     if mode == "cpu":
@@ -53,6 +60,10 @@ for index in range(count):
         while time.monotonic_ns() < until:
             pass
         measurement = (time.process_time_ns() - start) // 1000
+        os.write(1, struct.pack("!QQ", pid, measurement))
+        # The leader consumed the host's G before releasing this child.
+        # The host now holds stdin open until it has read the group counters.
+        os._exit(0 if not os.read(0, 1) else 6)
     elif mode == "session":
         time.sleep(15)
         os._exit(4)
@@ -143,10 +154,30 @@ def watch_session(pid, stack):
     return lambda: any(mask & select.POLLIN for _, mask in watcher.poll(2000))
 
 
+def cpu_packets(stream, expected, *, ready):
+    """Wait for one packet from every observed child, with an overall deadline."""
+    header = struct.Struct("!QQ")
+    deadline = time.monotonic() + 10
+    result = {}
+    while len(result) < len(expected):
+        packet = bytearray()
+        while len(packet) < header.size:
+            left = deadline - time.monotonic()
+            require(left > 0 and select.select([stream], [], [], left)[0])
+            chunk = stream.read(header.size - len(packet))
+            require(chunk)
+            packet.extend(chunk)
+        pid, usec = header.unpack(packet)
+        require(pid in expected and pid not in result and (usec == 0) == ready)
+        result[pid] = usec
+    return [result[pid] for pid in sorted(expected)]
+
+
 def check_cpu(data, samples):
     budget = data["elapsed_usec"] * data["cpu_quota_us"] / data["cpu_period_us"]
     usage = data["usage_usec"]
     data.update(child_cpu_usec=samples, quota_utilization=round(usage / budget, 3))
+    data["accounting_gap_usec"] = usage - sum(samples)
     # Account for partial periods at either edge of the measurement.
     require(data["nr_throttled"] >= 3 and budget / 2 <= usage <= budget + 2 * data["cpu_quota_us"])
     require(len(samples) == CHILDREN["cpu"] and min(samples) > 0
@@ -166,20 +197,35 @@ def trial(root, cores, mode, data):
             proc.stdin.flush()
             group = members(leaf, count + 1)
             require(proc.pid in group)
+            if mode == "cpu":
+                children = group - {proc.pid}
+                cpu_packets(proc.stdout, children, ready=True)
             confirm_limits(leaf, proc.limits, cores)
             before = proc.stats()
             start = time.monotonic_ns()
             require(proc.stdin.write(b"G") == 1)
+            if mode == "cpu":
+                samples = cpu_packets(proc.stdout, children, ready=False)
+                elapsed = (time.monotonic_ns() - start) // 1000
+                after = proc.stats()
+                require(members(leaf, count + 1) == group)
             proc.stdin.close()
             status = proc.wait(timeout=12)
-            elapsed = (time.monotonic_ns() - start) // 1000
+            if mode != "cpu":
+                elapsed = (time.monotonic_ns() - start) // 1000
             if mode == "session":
                 child, = members(leaf, 1)
                 require(child in group - {proc.pid})
                 exited = watch_session(child, stack)
             else:
                 require(not members(leaf, 0))
-            after = proc.stats()
+            final = proc.stats()
+            if mode != "cpu":
+                after = final
+            else:
+                require(final["oom_kill"] == after["oom_kill"])
+                data["teardown_cpu_usec"] = final["usage_usec"] - after["usage_usec"]
+                require(data["teardown_cpu_usec"] >= 0)
             data.update(children=count, elapsed_usec=elapsed, exit_code=status,
                         memory_peak_bytes=after["memory_peak_bytes"])
             for key in ("usage_usec", "nr_throttled", "oom_kill"):
@@ -190,7 +236,7 @@ def trial(root, cores, mode, data):
             else:
                 require(status == 0 and data["oom_kill"] == 0)
             if mode == "cpu":
-                check_cpu(data, [int((cwd / f"sample-{i}").read_text(encoding="ascii")) for i in range(count)])
+                check_cpu(data, samples)
             if mode in ("single", "joint"):
                 require(int((cwd / "sample-0").read_text(encoding="ascii")) == CHILD_MIB << 20)
                 peak = data["memory_peak_bytes"]
@@ -227,7 +273,8 @@ def main(argv=None):
         result["passed"] = True
     except (Exception, KeyboardInterrupt) as exc:
         result["failed_stage"] = stage
-        location = traceback.extract_tb(exc.__traceback__)[-1]
+        frames = traceback.extract_tb(exc.__traceback__)
+        location = frames[-2] if frames[-1].name == "require" and len(frames) > 1 else frames[-1]
         result.update(error=type(exc).__name__, module=Path(location.filename).name,
                       line=location.lineno, errno=getattr(exc, "errno", None))
     print(json.dumps(result, sort_keys=True))

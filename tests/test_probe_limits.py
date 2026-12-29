@@ -2,9 +2,10 @@
 """Offline tests with simulated counters. Never fork, change affinity or enter a real cgroup."""
 
 from contextlib import contextmanager, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,8 @@ class ProbeTests(unittest.TestCase):
             monotonic_ns=Mock(side_effect=[0, 2_500_000_000] * 4))))
         self.enterContext(patch.object(probe, "leaf_path", side_effect=lambda root, pid: self.leaf))
         self.enterContext(patch.object(probe.process_host, "limited_process", self.fake_worker))
+        self.ready = self.enterContext(patch.object(probe, "select", SimpleNamespace(
+            select=Mock(side_effect=lambda streams, *_: (streams, [], [])))))
         self.spawn = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError))
         self.session_exited = Mock(return_value=True)
         self.watch = self.enterContext(patch.object(probe, "watch_session", return_value=self.session_exited))
@@ -67,11 +70,9 @@ class ProbeTests(unittest.TestCase):
             if token == b"F":
                 procs.write_text(" ".join(str(411 + i) for i in range(count + 1)), encoding="ascii")
             elif token == b"G":
-                procs.write_text("412" if mode == "session" else "", encoding="ascii")
-                if mode == "cpu":
-                    for i in range(count):
-                        (cwd / f"sample-{i}").write_text("400000", encoding="ascii")
-                elif mode in ("single", "joint"):
+                if mode != "cpu":
+                    procs.write_text("412" if mode == "session" else "", encoding="ascii")
+                if mode in ("single", "joint"):
                     (cwd / "sample-0").write_text(str(size), encoding="ascii")
             return 1
 
@@ -84,7 +85,17 @@ class ProbeTests(unittest.TestCase):
             {"usage_usec": 5_000, "nr_throttled": 1, "oom_kill": 0},
             {"usage_usec": 1_209_000, "nr_throttled": self.throttled + 1,
              "oom_kill": self.oom_kill if mode == "joint" else 0, "memory_peak_bytes": self.peak},
+            {"usage_usec": 1_445_252, "nr_throttled": self.throttled + 6,
+             "oom_kill": 0, "memory_peak_bytes": self.peak},
         ]
+        if mode == "cpu":
+            proc.stdout = BytesIO(b"".join(struct.pack("!QQ", pid, sample)
+                                         for sample in (0, 400_000) for pid in (413, 414, 412)))
+            def close_barrier():
+                self.assertEqual(proc.stats.call_count, 2)
+                self.assertEqual(proc.stdout.read(), b"")
+                procs.write_bytes(b"")
+            proc.stdin.close.side_effect = close_barrier
         try:
             yield proc
         finally:
@@ -111,6 +122,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.gates, [(mode, token) for mode in ("cpu", "single", "joint", "session")
                                      for token in (b"F", b"G")])
         self.assertEqual(data["cpu"]["usage_usec"], 1_204_000)
+        self.assertEqual(data["cpu"]["teardown_cpu_usec"], 236_252)
+        self.assertEqual(data["cpu"]["accounting_gap_usec"], 4_000)
         self.assertEqual(data["cpu"]["nr_throttled"], 24)
         self.assertEqual(data["cpu"]["child_cpu_usec"], [400_000] * 3)
         self.assertEqual((data["single"]["oom_kill"], data["joint"]["oom_kill"]), (0, 1))
@@ -144,6 +157,22 @@ class ProbeTests(unittest.TestCase):
                                (2_400_000, [800_000] * 3)):
             with self.subTest(samples=samples), self.assertRaises(RuntimeError):
                 probe.check_cpu(dict(data, usage_usec=usage), samples)
+
+    def test_cpu_packets_are_exactly_once_and_bound_to_group_members(self):
+        packet = struct.Struct("!QQ").pack
+        one, two = packet(11, 120), packet(12, 150)
+        class ShortRead(BytesIO):
+            def read(self, size=-1):
+                return super().read(min(3, size))
+        self.assertEqual(probe.cpu_packets(ShortRead(two + one), {11, 12}, ready=False), [120, 150])
+        for bad in (one, one + one, one + two[:-1], one + packet(13, 1), one + packet(12, 0)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                probe.cpu_packets(BytesIO(bad), {11, 12}, ready=False)
+        with self.assertRaises(RuntimeError):
+            probe.cpu_packets(BytesIO(one), {11}, ready=True)
+        self.ready.select.side_effect = lambda *_: ([], [], [])
+        with self.assertRaises(RuntimeError):
+            probe.cpu_packets(BytesIO(one), {11}, ready=False)
 
     def test_sigkill_without_oom_counter_is_not_a_pass(self):
         self.oom_kill = 0
