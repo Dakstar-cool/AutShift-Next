@@ -1,21 +1,27 @@
 <p align="center">
   <img src="assets/readme/autshift.svg" width="84" height="84" alt="AutShift — a crescent moon on the Shift key">
 </p>
-<h1 align="center">AutShift</h1>
-<p align="center"><strong>The night shift for Codex</strong></p>
+<h1 align="center">AutShift Next</h1>
+<p align="center"><strong>Human &amp; AI Development Orchestration</strong></p>
 <p align="center"><strong>English</strong> · <a href="./README.ru.md" lang="ru">Русский</a></p>
 
-AutShift takes a development plan you've approved, assigns tasks to Codex chats, and checks that the changes work together. You get one progress report for the whole project at the time you choose.
+AutShift coordinates development in Codex from a plan you approve. It assigns independent work, keeps track of unfinished tasks and helps you review the integrated result. Use it for an overnight shift or a handoff during the day.
+
+This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. The first core component checks whether a worker's report matches a specific build and independent test records. Scheduling and worker management still depend on the Codex client.
+
+[Try the handoff check](#verify-a-handoff) · [Research and decisions (Russian)](docs/research/next/README.md) · [Roadmap (Russian)](docs/research/next/roadmap.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
 Copy this line and send it **in a Codex chat**.
 
 ```text
-$skill-installer https://github.com/Dakstar-cool/AutShift/tree/main/skills/autshift
+$skill-installer https://github.com/Dakstar-cool/AutShift-Next/tree/main/skills/autshift
 ```
 
 Once installation succeeds, you can use `$autshift` in your next message. Installation alone won't start a shift.
+
+Both editions use the skill name `autshift`. If you already have the original installed, try the commands below from a checkout before replacing your installed copy.
 
 <details>
 <summary>Install manually or with PowerShell</summary>
@@ -25,14 +31,14 @@ Copy the entire [`skills/autshift`](skills/autshift) folder into your Codex skil
 The PowerShell commands below require Git.
 
 ```powershell
-git clone --depth 1 https://github.com/Dakstar-cool/AutShift.git
+git clone --depth 1 https://github.com/Dakstar-cool/AutShift-Next.git
 if ($LASTEXITCODE -ne 0) { throw 'Could not clone AutShift' }
 $homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $skills = Join-Path $homeDir 'skills'
 $target = Join-Path $skills 'autshift'
 if (Test-Path -LiteralPath $target) { throw 'AutShift is already installed' }
 New-Item -ItemType Directory -Force -Path $skills | Out-Null
-Copy-Item -LiteralPath './AutShift/skills/autshift' -Destination $target -Recurse
+Copy-Item -LiteralPath './AutShift-Next/skills/autshift' -Destination $target -Recurse
 ```
 
 </details>
@@ -70,15 +76,27 @@ The coordinator keeps related changes with one worker and chooses a model and re
 
 Features depend on your Codex environment. If separate chats are unavailable, work can continue in the current chat. Timed reports require a scheduler. AutShift follows project rules and respects the permissions you've granted. Publishing or changing production services requires explicit permission.
 
-### Check local resources
+## Verify a handoff
+
+From the repository root, try the [sample assignment, report and evidence](examples/handoff) with Python and uv. The checker uses only the standard library. If you already have a trusted Python 3 interpreter, you can omit `uv run`.
+
+```sh
+uv run python -I -B skills/autshift/scripts/verify.py --plan examples/handoff/plan.json --report examples/handoff/report.json --evidence examples/handoff/evidence.json --candidate build-114
+```
+
+Both criteria pass for `build-114`. Change only the last argument to `build-115` and both stay open. The checker prints JSON and returns 0 for verified, 1 for incomplete or 2 for invalid input.
+
+Obtain the candidate ID and verification records independently of the worker. The checker compares records and leaves files untouched. It cannot authenticate the records, run the tests or approve a release. See the [version 1 contract](skills/autshift/references/handoff.md).
+
+## Check local resources
 
 The resource script reads local metrics and prints JSON. CPU load and available memory require `psutil`. Without it, you still get disk space and logical CPU counts. Pass `--nvidia` to query a local installation of `nvidia-smi`. A `null` value means the reading was unavailable.
 
 Run the resource check and tests from the repository root.
 
 ```sh
-python -I -B skills/autshift/scripts/resources.py
-python -B -m unittest discover -s tests -v
+uv run python -I -B skills/autshift/scripts/resources.py
+uv run python -B -m unittest discover -s tests -v
 ```
 
 ## Further reading
@@ -86,3 +104,9 @@ python -B -m unittest discover -s tests -v
 The skill instructions and reference files are in English.
 
 [Coordinator instructions](skills/autshift/SKILL.md) · [Example requests](skills/autshift/references/requests.md) · [Resource checks](skills/autshift/references/resources.md) · [Resuming work](skills/autshift/references/continuity.md)
+
+The [research archive](docs/research/next/README.md) covers the original implementation, Codex integration, [build vs reuse](docs/research/next/matrix.md), costs and [reproducible experiments](docs/research/next/experiments). Its measurements refer to the documented baseline. Production performance has yet to be measured.
+
+## License
+
+AutShift Next is licensed under the [Apache License 2.0](LICENSE). The [skill directory](skills/autshift/LICENSE) includes a copy for standalone installations. See [third-party notices](THIRD_PARTY_NOTICES.md) for external components.

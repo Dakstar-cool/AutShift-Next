@@ -1,21 +1,27 @@
 <p align="center">
   <img src="assets/readme/autshift.svg" width="84" height="84" alt="AutShift — полумесяц на клавише Shift">
 </p>
-<h1 align="center">AutShift</h1>
-<p align="center"><strong>Ночная смена для Codex</strong></p>
+<h1 align="center">AutShift Next</h1>
+<p align="center"><strong>Совместная разработка с ИИ в Codex</strong></p>
 <p align="center"><a href="./README.md" lang="en">English</a> · <strong>Русский</strong></p>
 
-AutShift берёт согласованный план разработки, распределяет задачи по рабочим чатам Codex и проверяет, как изменения работают вместе. В выбранное время вы получаете одну сводку по всему проекту.
+AutShift координирует разработку в Codex по согласованному с вами плану. Он распределяет независимые задачи, отслеживает незавершённую работу и помогает проверить общую сборку. Навык можно использовать для ночной смены или передачи работы в течение дня.
+
+Это отдельный форк [AutShift](https://github.com/Dakstar-cool/AutShift) с сохранённой историей Git. Первый модуль ядра сверяет отчёт исполнителя с конкретной сборкой и независимыми результатами проверок. Расписание и управление исполнителями по-прежнему зависят от возможностей клиента Codex.
+
+[Проверить передачу работы](#проверка-результата) · [Исследование и выводы](docs/research/next/README.md) · [Дорожная карта](docs/research/next/roadmap.md) · [Apache-2.0](LICENSE)
 
 ## Установка одной командой
 
 Скопируйте эту строку и отправьте её **в чат Codex**.
 
 ```text
-$skill-installer https://github.com/Dakstar-cool/AutShift/tree/main/skills/autshift
+$skill-installer https://github.com/Dakstar-cool/AutShift-Next/tree/main/skills/autshift
 ```
 
 После успешной установки `$autshift` будет доступен со следующего сообщения. Установка сама по себе не запускает работу.
+
+Обе версии используют имя навыка `autshift`. Если исходный навык уже установлен, проверить новый модуль можно из копии репозитория без замены установленной версии.
 
 <details>
 <summary>Установка вручную или через PowerShell</summary>
@@ -25,14 +31,14 @@ $skill-installer https://github.com/Dakstar-cool/AutShift/tree/main/skills/autsh
 Для установки через PowerShell понадобится Git.
 
 ```powershell
-git clone --depth 1 https://github.com/Dakstar-cool/AutShift.git
+git clone --depth 1 https://github.com/Dakstar-cool/AutShift-Next.git
 if ($LASTEXITCODE -ne 0) { throw 'Не удалось клонировать AutShift' }
 $homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $skills = Join-Path $homeDir 'skills'
 $target = Join-Path $skills 'autshift'
 if (Test-Path -LiteralPath $target) { throw 'Навык autshift уже установлен' }
 New-Item -ItemType Directory -Force -Path $skills | Out-Null
-Copy-Item -LiteralPath './AutShift/skills/autshift' -Destination $target -Recurse
+Copy-Item -LiteralPath './AutShift-Next/skills/autshift' -Destination $target -Recurse
 ```
 
 </details>
@@ -70,15 +76,27 @@ AutShift задаёт вопросы и присылает отчёты на я�
 
 Возможности зависят от среды Codex. Если отдельные чаты недоступны, работа может продолжиться в текущем. Для доставки сводки к заданному времени нужен планировщик. Навык соблюдает правила проекта и выданные разрешения. Для публикации или изменения рабочих служб нужно явное разрешение.
 
-### Проверка ресурсов
+## Проверка результата
+
+Из корня репозитория запустите сверку на [примере плана, отчёта и результатов тестов](examples/handoff). Скрипт использует стандартную библиотеку Python. Если у вас уже есть доверенный интерпретатор Python 3, можно опустить `uv run`.
+
+```sh
+uv run python -I -B skills/autshift/scripts/verify.py --plan examples/handoff/plan.json --report examples/handoff/report.json --evidence examples/handoff/evidence.json --candidate build-114
+```
+
+Для `build-114` подтверждаются оба критерия. Замените последний аргумент на `build-115`, и оба останутся открытыми. Скрипт выводит результат в JSON. Код 0 означает, что все критерии подтверждены, 1 — что проверка неполная, 2 — что входные данные некорректны.
+
+Получайте идентификатор сборки и подтверждения проверок независимо от исполнителя. Скрипт сверяет записи без изменения файлов. Он не устанавливает подлинность данных, не запускает тесты и не утверждает выпуск. [Описание формата v1](skills/autshift/references/handoff.md) доступно на английском.
+
+## Проверка ресурсов
 
 Скрипт читает локальные показатели и выводит JSON. Для замеров CPU и памяти нужен `psutil`. Без него доступны данные о дисках и числе логических процессоров. Параметр `--nvidia` добавляет запрос к локальной `nvidia-smi`, если она установлена. Значение `null` означает, что показатель получить не удалось.
 
 Из корня репозитория можно проверить скрипт и запустить тесты.
 
 ```sh
-python -I -B skills/autshift/scripts/resources.py
-python -B -m unittest discover -s tests -v
+uv run python -I -B skills/autshift/scripts/resources.py
+uv run python -B -m unittest discover -s tests -v
 ```
 
 ## Материалы
@@ -86,3 +104,9 @@ python -B -m unittest discover -s tests -v
 Инструкции и справочные материалы навыка написаны на английском.
 
 [Правила координатора](skills/autshift/SKILL.md) · [Примеры заданий](skills/autshift/references/requests.md) · [Ресурсы](skills/autshift/references/resources.md) · [Продолжение после паузы](skills/autshift/references/continuity.md)
+
+В [исследовании](docs/research/next/README.md) собраны аудит исходной версии, проверка интерфейсов Codex, [сравнение готовых компонентов](docs/research/next/matrix.md), анализ затрат и [воспроизводимые эксперименты](docs/research/next/experiments). Измерения относятся к указанным в исследовании версиям. Эффективность новой реализации на реальных проектах ещё предстоит измерить.
+
+## Лицензия
+
+AutShift Next распространяется на условиях [Apache License 2.0](LICENSE). В [папке навыка](skills/autshift/LICENSE) есть копия лицензии для отдельной установки. Сведения о внешних компонентах приведены в [перечне уведомлений](THIRD_PARTY_NOTICES.md).
