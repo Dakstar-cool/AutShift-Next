@@ -51,7 +51,7 @@ def _posix_path(value, *, directory=False, codex=False):
 
 
 def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
-               *, portable=False):
+               *, portable=False, cgroup_root=None):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -63,8 +63,13 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
     if allow_edits:
         extra.append("--allow-edits")
     script = Path(__file__).resolve().with_name("dispatcher.py")
-    if portable:
-        extra.append("--portable")
+    if cgroup_root is not None and (portable or sys.platform != "linux"):
+        raise ValueError("cgroups require a Linux host without --portable")
+    if portable or cgroup_root is not None:
+        if portable:
+            extra.append("--portable")
+        else:
+            extra.extend(("--cgroup-root", _posix_path(cgroup_root, directory=True)))
         path = _posix_path
         executable = _posix_path(codex, codex=True)
     else:
@@ -73,7 +78,7 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
     interpreter = path(sys.executable)
     # Resolving a venv's bin/python link would lose its installed test tools.
     return [
-        sys.executable if portable else interpreter, "-I", "-B", path(str(script)),
+        sys.executable if portable or cgroup_root is not None else interpreter, "-I", "-B", path(str(script)),
         "--db", path(db), "serve", "--codex", executable,
         "--cwd", path(cwd, directory=True), "--cpu-percent", str(cpu_percent),
         "--memory-mib", str(memory_mib), "--timeout", str(timeout),
@@ -82,11 +87,11 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
 
 
 def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
-           portable=False):
+           portable=False, cgroup_root=None):
     """Return the dispatcher process. The caller verifies readiness against the ledger token."""
     if type(portable) is not bool:
         raise ValueError("invalid portable option")
-    if portable:
+    if portable or cgroup_root is not None:
         if os.name != "posix" or sys.platform not in ("linux", "darwin"):
             raise OSError("portable background dispatch requires Linux or macOS")
         options = {"start_new_session": True}
@@ -96,9 +101,9 @@ def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1
         startup.wShowWindow = subprocess.SW_HIDE
         options = {"startupinfo": startup, "creationflags": subprocess.CREATE_NO_WINDOW}
     else:
-        raise OSError("background dispatch requires Windows or explicit --portable on Linux or macOS")
+        raise OSError("background dispatch requires Windows, --cgroup-root on Linux or explicit --portable")
     argv = _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token,
-                      jobs, allow_edits, portable=portable)
+                      jobs, allow_edits, portable=portable, cgroup_root=cgroup_root)
     return subprocess.Popen(
         argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

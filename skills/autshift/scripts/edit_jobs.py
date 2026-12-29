@@ -7,6 +7,7 @@ import uuid
 
 import dispatch_queue as queue
 import ledger
+import process_host
 import test_runner
 import worktrees
 
@@ -95,13 +96,13 @@ def check(args, work, result):
                          (snap["commit"], ledger.encode(snap["files"]), attempt))
         store.log("worker_snapshot", attempt, **snap)
     return _test(args.cwd, target, edit["revision"], snap, json.loads(edit["tests"]),
-                 args.cpu_percent, args.memory_mib, args.timeout)
+                 args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None))
 
 
-def _test(repo, target, revision, snap, tests, cpu, memory, timeout):
+def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root=None):
     outcome = {"stage": "failed", "snapshot": snap["commit"], "files": snap["files"]}
     try:
-        checks = test_runner.run(target, tests, cpu, memory, timeout)
+        checks = test_runner.run(target, tests, cpu, memory, timeout, cgroup_root=cgroup_root)
         outcome["checks"] = checks
         if not checks["passed"]:
             outcome["error"] = checks["reason"]
@@ -126,9 +127,13 @@ def retry(args):
     target = Path(edit["worktree"])
     if worktrees.base(target) != edit["snapshot"] or worktrees.base(repo) != edit["revision"]:
         raise ledger.Conflict("checkouts changed after the interruption")
+    root = getattr(args, "cgroup_root", None)
+    if item["limits"].get("limit_mode") == "linux_cgroup_v2" and root is None:
+        raise ledger.Conflict("this snapshot requires a verified Linux cgroup")
+    process_host.preflight(root, item["limits"]["cpu_percent"], item["limits"]["memory_mib"])
     snap = {"commit": edit["snapshot"], "files": edit["files"]}
     outcome = _test(repo, target, edit["revision"], snap, edit["tests"],
-                    item["limits"]["cpu_percent"], item["limits"]["memory_mib"], args.timeout)
+                    item["limits"]["cpu_percent"], item["limits"]["memory_mib"], args.timeout, root)
     with ledger.session(args.db) as store:
         queue.finish(store, args.attempt, item["thread"], item["turn"], "completed", item["answer"])
         store.db.execute("UPDATE dispatcher SET pid=NULL,shutdown=1,error=NULL")

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Temporary GitHub-hosted CI guest. The caller chooses the non-native architecture.
+minimumLimaVersion: "2.3.2"
+vmType: qemu
+plain: true
+cpus: 2
+memory: 2GiB
+disk: 8GiB
+mounts: []
+propagateProxyEnv: false
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+user:
+  name: autshift
+  uid: 1001
+  comment: AutShift CI
+
+# Pinned entries from Lima's _images/ubuntu-24.04.yaml at v2.3.2.
+# When Canonical retires a dated image, refresh the URL and digest together.
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
+    arch: x86_64
+    digest: sha256:ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+    digest: sha256:ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7

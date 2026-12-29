@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run trusted workers in a Windows job or a supervised POSIX process group.
+"""Run trusted workers in a Windows job, a Linux cgroup or a POSIX group.
 
 The caller must obtain consent for POSIX execution without aggregate quotas.
 Processes that deliberately leave the POSIX group are outside its scope.
@@ -43,16 +43,31 @@ def _affinity(percent):
         return 0
 
 
-def _supervise(lifetime, notice, cpu_percent, argv):
+def _gated_exec(gate, argv):
+    # This interpreter starts with -I -S, before any project code or site hooks.
+    # On a rejected attachment, host crash or timeout the pipe closes without a byte.
+    if os.read(gate, 1) != b"G":
+        return 125
+    os.close(gate)
+    os.execv(argv[0], argv)
+
+
+def _supervise(lifetime, notice, cpu_percent, gate, cleanup, argv):
     # Only the leader of the new private session may signal its own group.
     # Keep it alive after the worker exits, so its PGID cannot be recycled.
     if os.getpid() != os.getsid(0) or os.getpid() != os.getpgrp():
         return 2
     try:
-        count = _affinity(cpu_percent)
+        count = _affinity(cpu_percent) if gate < 0 else 0
         if _readable(lifetime, 0):
             return 1
-        worker = subprocess.Popen(argv, close_fds=True, shell=False)
+        if gate >= 0:
+            bootstrap = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()),
+                         "--enter", str(gate)]
+            worker = subprocess.Popen([*bootstrap, *argv], pass_fds=(gate,), shell=False)
+            os.close(gate)
+        else:
+            worker = subprocess.Popen(argv, close_fds=True, shell=False)
         for fd in (0, 1, 2):
             os.close(fd)
         os.write(notice, _NOTICE.pack(worker.pid, count))
@@ -65,7 +80,12 @@ def _supervise(lifetime, notice, cpu_percent, argv):
         _readable(lifetime, None)
     finally:
         # This includes the helper itself. EOF also arrives on abrupt host exit.
-        os.killpg(0, signal.SIGKILL)
+        try:
+            if cleanup >= 0:
+                # Descendants may have entered a different session.
+                os.write(cleanup, b"1")
+        finally:
+            os.killpg(0, signal.SIGKILL)
 
 
 def _receive(fd, timeout, argv):
@@ -78,12 +98,13 @@ def _receive(fd, timeout, argv):
 
 
 class _PosixWorker:
-    def __init__(self, supervisor, notice, argv, cpu_percent, memory_mib):
+    def __init__(self, supervisor, notice, argv, cpu_percent, memory_mib, quota, gate):
         self.args = argv
         self.stdin, self.stdout, self.stderr = supervisor.stdin, supervisor.stdout, None
         self._notice = notice
         self.returncode = None
         self.pid, count = _receive(notice, 15, argv)
+        self._quota = quota
         self.limits = {
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "cpu_hard_cap": False, "job_memory": False, "kill_on_close": False,
@@ -91,10 +112,22 @@ class _PosixWorker:
             "cleanup": "supervisor_on_pipe_eof", "scope": "original_process_group",
             "process_group": supervisor.pid,
         }
+        if quota is not None:
+            quota.attach(self.pid)
+            self.limits.update(quota.limits, limit_mode="linux_cgroup_v2",
+                               scope="cgroup_v2", cleanup="cgroup.kill", swap_max_bytes=0)
+            if gate.write(b"G") != 1:
+                raise OSError("could not authorize verified worker")
+            gate.close()
+
+    def stats(self):
+        return self._quota.stats() if self._quota is not None else {}
 
     def wait(self, timeout=None):
         if self.returncode is None:
             self.returncode, _ = _receive(self._notice, timeout, self.args)
+            if self._quota is not None and not self.returncode and self.stats()["oom_kill"]:
+                self.returncode = -signal.SIGKILL
         return self.returncode
 
     def poll(self):
@@ -105,8 +138,10 @@ class _PosixWorker:
 
 
 @contextmanager
-def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
+def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False, cgroup_root=None):
     """Yield a binary stdio worker. No shell, pre-exec callback or global limits."""
+    if cgroup_root is not None and sys.platform != "linux":
+        raise OSError("Linux cgroups are unavailable on this system")
     if os.name == "nt":
         with winjob.limited_process(argv, cwd, cpu_percent, memory_mib,
                                     merge_stderr=merge_stderr) as proc:
@@ -123,6 +158,7 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
         raise ValueError("invalid worker limits or stream option")
 
     with ExitStack() as host:
+        quota = gate = None
         with ExitStack() as child:
             watch, write = os.pipe()
             child.callback(os.close, watch)
@@ -130,10 +166,20 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
             read, send = os.pipe()
             child.callback(os.close, send)
             host.callback(os.close, read)
+            passed = [watch, send]
+            gate_fd = cleanup = -1
+            if cgroup_root is not None:
+                import linux_quota
+                quota = host.enter_context(linux_quota.group(cgroup_root, cpu_percent, memory_mib))
+                cleanup = child.enter_context(quota.open_kill()).fileno()
+                gate_fd, release = os.pipe()
+                child.callback(os.close, gate_fd)
+                gate = host.enter_context(os.fdopen(release, "wb", buffering=0))
+                passed.extend((gate_fd, cleanup))
             helper = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()),
-                      "--supervise", str(watch), str(send), str(cpu_percent)]
+                      "--supervise", str(watch), str(send), str(cpu_percent), str(gate_fd), str(cleanup)]
             supervisor = subprocess.Popen(
-                [*helper, *argv], cwd=cwd, start_new_session=True, pass_fds=(watch, send),
+                [*helper, *argv], cwd=cwd, start_new_session=True, pass_fds=passed,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, shell=False,
                 stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
             )
@@ -141,7 +187,7 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
         host.callback(supervisor.stdout.close)
         proc = None
         try:
-            proc = _PosixWorker(supervisor, read, argv, cpu_percent, memory_mib)
+            proc = _PosixWorker(supervisor, read, argv, cpu_percent, memory_mib, quota, gate)
             yield proc
         finally:
             lifetime.close()
@@ -156,6 +202,20 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
                     proc.poll()
                 except OSError:
                     proc.returncode = -signal.SIGKILL
+
+
+def preflight(root, cpu_percent, memory_mib):
+    """Test actual migration permissions before reserving work or retrying."""
+    if root is None:
+        return
+    try:
+        with limited_process([sys.executable, "-I", "-B", "-S", "-c", "pass"],
+                             Path.cwd(), cpu_percent, memory_mib, cgroup_root=root) as probe:
+            probe.stdin.close()
+            if probe.wait(timeout=10) != 0:
+                raise RuntimeError("Linux quota preflight failed")
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("cannot verify delegated cgroup v2 limits or process migration") from None
 
 
 def capture_tail(proc, timeout: float) -> tuple[int, bytes]:
@@ -188,6 +248,8 @@ def capture_tail(proc, timeout: float) -> tuple[int, bytes]:
 
 
 if __name__ == "__main__":
-    if os.name != "posix" or len(sys.argv) < 6 or sys.argv[1] != "--supervise":
-        sys.exit(2)
-    sys.exit(_supervise(*map(int, sys.argv[2:5]), sys.argv[5:]))
+    if os.name == "posix" and len(sys.argv) >= 4 and sys.argv[1] == "--enter":
+        sys.exit(_gated_exec(int(sys.argv[2]), sys.argv[3:]))
+    if os.name == "posix" and len(sys.argv) >= 8 and sys.argv[1] == "--supervise":
+        sys.exit(_supervise(*map(int, sys.argv[2:7]), sys.argv[7:]))
+    sys.exit(2)

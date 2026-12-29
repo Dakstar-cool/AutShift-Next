@@ -142,12 +142,13 @@ def _tool(command, root):
     return str(path)
 
 
-def run(root, profile, cpu_percent, memory_mib, deadline):
+def run(root, profile, cpu_percent, memory_mib, deadline, cgroup_root=None):
     def execute(tool, *args):
         argv = [_tool(tool, root), *args]
         if deadline <= time.monotonic():
             raise subprocess.TimeoutExpired(argv, 0)
-        with process_host.limited_process(argv, root, cpu_percent, memory_mib, merge_stderr=True) as proc:
+        with process_host.limited_process(argv, root, cpu_percent, memory_mib, merge_stderr=True,
+                                          cgroup_root=cgroup_root) as proc:
             proc.stdin.close()
             return process_host.capture_tail(proc, max(0, deadline - time.monotonic()))
 

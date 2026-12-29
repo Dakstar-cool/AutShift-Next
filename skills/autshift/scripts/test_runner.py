@@ -101,9 +101,9 @@ def _worker(name):
     return 0 if reason == "passed" else 1
 
 
-def _one(root, name, cpu_percent, memory_mib, deadline):
+def _one(root, name, cpu_percent, memory_mib, deadline, cgroup_root):
     argv = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker", name]
-    with process_host.limited_process(argv, root, cpu_percent, memory_mib) as proc:
+    with process_host.limited_process(argv, root, cpu_percent, memory_mib, cgroup_root=cgroup_root) as proc:
         proc.stdin.close()
         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
         # A descendant may still hold a pipe open. Do not wait for EOF. Windows
@@ -122,7 +122,8 @@ def _one(root, name, cpu_percent, memory_mib, deadline):
     return "runner_error", 0, 0
 
 
-def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout: int) -> dict:
+def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout: int,
+        *, cgroup_root=None) -> dict:
     """Run explicit profiles under a shared deadline. Stop at the first failure."""
     profiles = [build_profiles.parse(name) for name in validate_tests(tests)]
     if (any(type(n) is not int or n <= 0 for n in (cpu_percent, memory_mib, timeout))
@@ -148,9 +149,9 @@ def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout:
             if time.monotonic() >= deadline:
                 return summary("timeout")
             if profile.kind == "unittest":
-                result = _one(root, profile.inputs[0], cpu_percent, memory_mib, deadline)
+                result = _one(root, profile.inputs[0], cpu_percent, memory_mib, deadline, cgroup_root)
             else:
-                result = build_profiles.run(root, profile, cpu_percent, memory_mib, deadline)
+                result = build_profiles.run(root, profile, cpu_percent, memory_mib, deadline, cgroup_root)
             reason, ran, ignored = result
             count += ran
             skipped += ignored

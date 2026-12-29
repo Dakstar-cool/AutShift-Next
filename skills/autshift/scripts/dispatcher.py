@@ -40,8 +40,11 @@ def cli():
         return cmd
 
     def portable(cmd):
-        cmd.add_argument("--portable", action="store_true",
-                         help="required on Linux/macOS: accept process groups without hard CPU or memory limits")
+        mode = cmd.add_mutually_exclusive_group()
+        mode.add_argument("--portable", action="store_true",
+                          help="accept POSIX process groups without hard CPU or memory limits")
+        mode.add_argument("--cgroup-root", type=Path,
+                          help="Linux only: absolute, delegated cgroup v2 domain with CPU and memory")
 
     def limits(cmd):
         portable(cmd)
@@ -117,21 +120,32 @@ def prompt_file(path):
     return prompt
 
 
+def quota_options(args):
+    root = getattr(args, "cgroup_root", None)
+    return {"cgroup_root": root} if root is not None else {}
+
+
 def check_platform(args):
     portable = getattr(args, "portable", False)
+    if quota_options(args):
+        if portable or os.name != "posix" or sys.platform != "linux":
+            raise ValueError("--cgroup-root requires Linux, without --portable")
+        if not args.cgroup_root.is_absolute() or ".." in args.cgroup_root.parts:
+            raise ValueError("use an absolute delegated Linux cgroup v2 directory")
+        return
     if os.name == "nt":
         if portable:
             raise ValueError("--portable is only available on Linux and macOS")
     elif os.name == "posix" and sys.platform in ("linux", "darwin"):
         if portable is not True:
-            raise ValueError("Linux and macOS require --portable to accept execution without hard CPU or memory limits")
+            raise ValueError("use --cgroup-root on Linux or explicitly accept weaker POSIX limits with --portable")
     else:
         raise ValueError("execution requires Windows, Linux or macOS")
 
 
-def execution_result(result):
-    return {**result, "limit_mode": "windows_job" if os.name == "nt" else "portable",
-            "hard_limits": os.name == "nt"}
+def execution_result(args, result):
+    mode = "windows_job" if os.name == "nt" else "linux_cgroup_v2" if quota_options(args) else "portable"
+    return {**result, "limit_mode": mode, "hard_limits": mode != "portable"}
 
 
 def check_limits(args):
@@ -141,6 +155,9 @@ def check_limits(args):
             and jobs <= args.memory_mib <= 2**30 and 1 <= args.timeout <= 86400
             and 1 <= getattr(args, "idle", 1) <= 86400):
         raise ValueError("use 1..8 slots with positive CPU and MiB each, CPU up to 100 and seconds 1..86400")
+    if quota_options(args):
+        import process_host
+        process_host.preflight(args.cgroup_root, args.cpu_percent // jobs, args.memory_mib // jobs)
 
 
 def check_worker(args):
@@ -173,7 +190,7 @@ def worker(args):
     argv = server_args(args.codex)
     for retry in (False, True):
         with process_host.limited_process(argv, str(args.cwd),
-                                          args.cpu_percent, args.memory_mib) as proc:
+                                          args.cpu_percent, args.memory_mib, **quota_options(args)) as proc:
             client = codex_api.Client(proc)
             client.require_chatgpt()
             enabled = client.enabled_servers(args.cwd)
@@ -311,7 +328,8 @@ def launch(args):
         queue.reserve(store, token)
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
                              args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
-                             args.jobs, args.allow_edits, portable=getattr(args, "portable", False))
+                             args.jobs, args.allow_edits, portable=getattr(args, "portable", False),
+                             **quota_options(args))
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         with ledger.session(args.db, readonly=True) as store:
@@ -331,8 +349,8 @@ def run(args):
         if not args.cwd.is_dir():
             raise ValueError("provide a trusted working directory")
         args.cwd = args.cwd.resolve(strict=True)
-        return execution_result(test_runner.run(args.cwd, args.test, args.cpu_percent,
-                                                args.memory_mib, args.timeout))
+        return execution_result(args, test_runner.run(args.cwd, args.test, args.cpu_percent,
+                                                args.memory_mib, args.timeout, **quota_options(args)))
     args.db = args.db.resolve(strict=True)
     if hasattr(args, "cwd"):
         args.cwd = args.cwd.resolve(strict=True)
@@ -340,12 +358,12 @@ def run(args):
             raise ValueError("provide a trusted working directory with the ledger outside it")
     if action in ("start", "serve"):
         check_worker(args)
-        return execution_result(serve(args) if action == "serve" else launch(args))
+        return execution_result(args, serve(args) if action == "serve" else launch(args))
     if action in ("integrate", "integration", "recover-integration"):
         import integration
         if action == "integrate":
             check_limits(args)
-            return execution_result(integration.run(args))
+            return execution_result(args, integration.run(args))
         return integration.run(args)
     if action == "recover":
         with queue.exclusive(args.db), ledger.session(args.db) as store:
@@ -355,7 +373,7 @@ def run(args):
         if not 1 <= args.timeout <= 86400:
             raise ValueError("use a timeout of 1..86400 seconds")
         with queue.exclusive(args.db):
-            return execution_result(edit_jobs.retry(args))
+            return execution_result(args, edit_jobs.retry(args))
     if action == "status":
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
@@ -406,7 +424,7 @@ def main():
     except RuntimeError as exc:
         print(f"Dispatch error: {exc}", file=sys.stderr)
         return 4
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, subprocess.SubprocessError):
         print("Check ledger, installation, lock and file permissions.", file=sys.stderr)
         return 4
     print(json.dumps(result, sort_keys=True))

@@ -102,7 +102,8 @@ def _integrate(args, repo):
         with ledger.session(args.db) as store:
             store.db.execute("UPDATE integrations SET stage='checking',candidate=? WHERE branch=?",
                              (candidate, branch))
-        checks = test_runner.run(target, tests, args.cpu_percent, args.memory_mib, args.timeout)
+        checks = test_runner.run(target, tests, args.cpu_percent, args.memory_mib, args.timeout,
+                                 cgroup_root=getattr(args, "cgroup_root", None))
         with ledger.session(args.db) as store:
             store.db.execute("UPDATE integrations SET checks=? WHERE branch=?",
                              (ledger.encode(checks), branch))
