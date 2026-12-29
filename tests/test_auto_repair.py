@@ -133,11 +133,19 @@ class Repairs(unittest.TestCase):
         self.assertEqual(latest["schedule"]["priority"], 3)
         self.assertEqual(latest["schedule"]["check_memory"], 1024)
         edit, test = latest["schedule"]["operations"]
-        self.assertEqual(edit["forecast"]["samples"], 1)
+        self.assertEqual(old["schedule"]["operations"][0]["phase"], "development")
+        self.assertEqual((edit["kind"], edit["phase"], edit["forecast"]["phase"]),
+                         ("edit", "repair", "repair"))
+        self.assertEqual(edit["forecast"]["samples"], 0)
+        self.assertIsNone(edit["forecast"]["estimate_seconds"])
+        self.assertIsNone(test["forecast"]["phase"])
         self.assertEqual(test["forecast"]["basis"], "cold_start")
         with ledger.session(self.db, readonly=True) as store:
             self.assertFalse(store.db.execute("SELECT 1 FROM edit_repairs WHERE brief IS NOT NULL").fetchone())
-        self.assertEqual(dispatcher.run(self.parse("forecast"))["scored"], 1)
+        report = dispatcher.run(self.parse("forecast"))
+        self.assertEqual(report["scored"], 0)
+        self.assertEqual({g["phase"] for g in report["groups"] if g["kind"] == "edit"},
+                         {"development", "repair"})
         result = dispatcher.run(self.parse("integrate", "--attempt", key, "--branch", "fix", *PORTABLE))
         self.assertEqual(result["stage"], "integrated")
         self.assertEqual(worktrees.base(self.repo), self.base)

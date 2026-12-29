@@ -82,13 +82,17 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((self.failed / "test.log").read_bytes(), b"retain")
 
     def test_unchanged_retry_has_identical_tree_despite_distinct_commit(self):
-        self.repair()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as launches:
+            self.repair()
+        self.assertLessEqual(launches.call_count, 28)
         copy = wt.snapshot(self.repo, self.target, self.rev, self.paths)["commit"]
         self.assertNotEqual(copy, self.commit)
-        self.assertTrue(wt.same_tree(self.repo, copy, self.commit))
+        with patch.object(subprocess, "run", wraps=subprocess.run) as launches:
+            self.assertTrue(wt.same_tree(self.repo, copy, self.commit))
+        self.assertEqual(launches.call_count, 1)
         for invalid in ("HEAD", self.commit[:8], "0" * len(copy), self.tree):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                wt.same_tree(self.repo, invalid, invalid)
+                wt.same_tree(self.repo, copy, invalid)
 
     def test_rejects_empty_out_of_scope_unrelated_and_merge_commits_before_checkout(self):
         other = self.git("commit-tree", self.tree, "-m", "unrelated")

@@ -25,7 +25,9 @@ Choose [process limits](limits.md) for execution commands. Windows uses Job Obje
 - The scheduler considers goal dependencies, priority and path depth. It can start smaller work while a larger request waits. After eight skips an eligible request gets FIFO precedence. Missing required readings defer the affected operation. Disk space and VRAM are estimates. VRAM must fit on one reported NVIDIA device. Measurements cannot guarantee future availability or reserve hardware.
 - `status` shows decisions and reasons. `result` adds `schedule.operations` with the assigned budgets. With `--usage` in either mode, `schedule.usage` can contain the latest cumulative token counters for a fresh chat's first turn. Missing data or a resumed chat gives no count. Do not treat that as zero or as a measure of remaining account allowance.
 
-Use [`forecast`](recovery.md#read-a-duration-forecast) to compare pending operation estimates with errors measured in this ledger. Adaptive admission records the estimate in `schedule.operations[].forecast`. A cold start has no numeric estimate. Resource decisions use measured capacity independently of the forecast.
+Use [`forecast`](recovery.md#read-a-duration-forecast) to compare pending operation estimates with errors measured in this ledger. Adaptive admission records the estimate in `schedule.operations[].forecast`. Development and repair have separate histories, so the first repair may be a cold start with no numeric estimate even after many development turns. Resource decisions use measured capacity independently of the forecast.
+
+For a [finite batch](recovery.md#finish-a-finite-batch), add `--drain` to `start` or `serve`. A saved edit waiting for checks or a paused job keeps the queue nonempty. The idle timeout still applies.
 
 ## Pause and recover
 

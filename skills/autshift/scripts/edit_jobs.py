@@ -60,6 +60,14 @@ def submit(store, args, prompt, revision):
                 raise ValueError("check minima must meet plan requirements")
         store.db.execute("INSERT INTO dispatch_policy(attempt,check_cpu,check_memory) VALUES(?,?,?)",
                          (args.attempt, cpu, memory))
+    phase = getattr(args, "phase", "development")
+    if phase not in ("development", "repair"):
+        raise ValueError("use development or repair for the edit phase")
+    store.db.execute("""CREATE TABLE IF NOT EXISTS edit_phases (
+        attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
+        phase TEXT NOT NULL CHECK(phase IN ('development','repair'))
+    )""")
+    store.db.execute("INSERT INTO edit_phases VALUES(?,?)", (args.attempt, phase))
     maximum = getattr(args, "max_repairs", 0)
     if maximum:
         if any((parent / ".git").exists() for parent in args.db.parents):
@@ -71,8 +79,9 @@ def submit(store, args, prompt, revision):
         """INSERT INTO edits(attempt,revision,worktree,paths,tests,stage)
            VALUES(?,?,?,?,?,'queued')""", (args.attempt, revision, str(target),
                                           ledger.encode(paths), ledger.encode(tests)))
-    store.log("edit_requested", args.attempt, revision=revision, paths=paths, tests=tests)
-    return claimed | {"revision": revision, "worktree": str(target), "paths": paths, "tests": tests}
+    store.log("edit_requested", args.attempt, revision=revision, paths=paths, tests=tests, phase=phase)
+    return claimed | {"revision": revision, "worktree": str(target), "paths": paths,
+                      "tests": tests, "phase": phase}
 
 
 def prepare(args, work):

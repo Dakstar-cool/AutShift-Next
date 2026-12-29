@@ -61,18 +61,18 @@ except (ImportError, OSError, RuntimeError, ValueError):
 """
 _LIMITS = {"--cpu-percent", "--memory-mib", "--timeout"}
 _TESTS = {"--test", "--check"}
-_FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage"}
+_FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage", "--drain"}
 _PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file"}
 _SUBMIT = {"--cwd", "--prompt-file", "--plan", "--task", "--attempt"}
 _WORKER = ({"--cwd", "--codex", "--cgroup-root"}, _LIMITS | {"--jobs", "--idle", "--allow-edits",
-                                                                      "--adaptive", "--usage", "--check-jobs",
+                                                                      "--adaptive", "--usage", "--drain", "--check-jobs",
                                                                       "--reserve-mib"})
 # Required and optional public options. Never forward the internal serve token.
 _ACTIONS = {
     "check": ({"--cwd", "--cgroup-root"}, _LIMITS | _TESTS),
     "submit": (_SUBMIT, {"--candidate", "--resume-from", "--model"}),
     "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | {"--model", "--check-cpu", "--check-memory-mib",
-                                                        "--max-repairs", "--repair-file"}),
+                                                        "--max-repairs", "--repair-file", "--phase"}),
     "integrate": ({"--branch", "--attempt", "--cgroup-root"}, _LIMITS | _TESTS),
     "integration": ({"--branch"}, set()),
     "recover-integration": ({"--branch"}, set()),

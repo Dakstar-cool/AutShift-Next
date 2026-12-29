@@ -69,7 +69,7 @@ def describe(store, key):
     result["operations"] = [dict(op) | {"details": json.loads(op["details"]) if op["details"] else None}
                             for op in store.db.execute(
         "SELECT * FROM dispatch_operations WHERE attempt=? ORDER BY id", (key,))]
-    forecast.annotate(store, key, result["operations"])
+    forecast.annotate(store, key, result["operations"], result["decision"])
     return result
 
 
@@ -80,7 +80,7 @@ def stamp():
 def finish(store, attempt, state, details=None):
     if not available(store):
         return
-    active = store.db.execute("""SELECT id,started FROM dispatch_operations
+    active = store.db.execute("""SELECT id,started,attempt,kind FROM dispatch_operations
                                  WHERE attempt=? AND ended IS NULL""", (attempt,)).fetchone()
     if not active:
         return
@@ -93,6 +93,7 @@ def finish(store, attempt, state, details=None):
         if row and row["decision"]:
             decision = json.loads(row["decision"])
             decision["forecast"] = observed
+            decision["phase"] = observed["phase"]
             store.db.execute("UPDATE dispatch_policy SET decision=? WHERE attempt=?",
                              (ledger.encode(decision), attempt))
 
@@ -159,17 +160,17 @@ def next_operation(store, args, readings):
     blocked = {}
     overrides = {}
     rows = store.db.execute(
-        """SELECT j.attempt,j.seq,j.state,j.model,a.task,p.priority,p.paused,p.check_cpu,p.check_memory,
-                  coalesce(p.skips,0) AS skips
+        f"""SELECT j.attempt,j.seq,j.state,j.model,a.task,p.priority,p.paused,p.check_cpu,p.check_memory,
+                  coalesce(p.skips,0) AS skips,e.stage,e.tests,{forecast.phase_sql(store)} AS phase
            FROM dispatch_jobs j JOIN attempts a ON a.id=j.attempt
            LEFT JOIN dispatch_policy p ON p.attempt=j.attempt
            LEFT JOIN edits e ON e.attempt=j.attempt
            WHERE j.state='queued' OR (j.state='running' AND e.stage='waiting') ORDER BY j.seq""")
     for item in rows:
         key = item["attempt"]
-        edit = store.edit(key)
+        edit = item if item["stage"] is not None else None
         kind = kinds[key] = _kind(edit)
-        signatures[key] = forecast.signature(kind, item["model"], edit["tests"] if edit else None)
+        signatures[key] = forecast.signature(kind, item["model"], item["tests"], phase=item["phase"])
         if item["paused"]:
             blocked[key] = "paused"
         elif edit and not args.allow_edits:
@@ -204,6 +205,7 @@ def next_operation(store, args, readings):
         key = decision["attempt"]
         decision["kind"] = kinds[key]
         decision["forecast"] = predictions[key]
+        decision["phase"] = predictions[key]["phase"]
         if decision["decision"] == "start":
             if chosen is None:
                 chosen = decision

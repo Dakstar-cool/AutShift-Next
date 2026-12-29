@@ -10,6 +10,9 @@ import subprocess
 import verify
 
 
+WORKTREE_DRIVERS = r"^(filter\..*\.(smudge|clean|process)|merge\..*\.driver)$"
+
+
 def read_turn(path: Path, *, thread: str, turn: str) -> str:
     """Return a terminal execution status. This never accepts the worker's work."""
     verify.identifier(thread, "thread")
@@ -36,7 +39,7 @@ def read_turn(path: Path, *, thread: str, turn: str) -> str:
     return status
 
 
-def git_candidate(path: Path) -> str:
+def git_candidate(path: Path, *, for_edit=False) -> str:
     """Observe a clean checkout without locking out later edits."""
     git = shutil.which("git")
     if not git:
@@ -66,17 +69,21 @@ def git_candidate(path: Path) -> str:
             raise ValueError("cannot verify Git checkout")
         return proc.stdout
 
-    def head():
-        oid = run("rev-parse", "--verify", "HEAD^{commit}").strip()
-        if not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
+    def head(*options):
+        output = run("rev-parse", *options, "--verify", "HEAD^{commit}").splitlines()
+        if options and (not output or output.pop(0)):
+            raise ValueError("expected a Git checkout root")
+        if len(output) != 1 or not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", output[0]):
             raise ValueError("invalid Git commit identifier")
-        return oid.decode("ascii")
+        return output[0].decode("ascii")
 
-    if run("rev-parse", "--show-prefix").strip():
-        raise ValueError("expected a Git checkout root")
-    if run("config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$", missing_ok=True):
-        raise ValueError("Git clean filters are unsupported")
-    before = head()
+    # The first rev-parse also checks that Git selected the checkout root.
+    # Inspect the index and status between two independent HEAD observations.
+    before = head("--show-prefix")
+    drivers = WORKTREE_DRIVERS if for_edit else r"^filter\..*\.(clean|process)$"
+    if run("config", "--name-only", "--get-regexp", drivers, missing_ok=True):
+        raise ValueError("external Git filters or merge drivers are unsupported" if for_edit
+                         else "Git clean filters are unsupported")
     tracked = run("ls-files", "--cached", "-v", "-z")
     if any(entry[:1] == b"S" or entry[:1].islower() for entry in tracked.split(b"\0")):
         raise ValueError("Git index hides tracked paths")

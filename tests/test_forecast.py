@@ -43,12 +43,12 @@ class ForecastTests(unittest.TestCase):
             queue.reserve(db, "token", adaptive=True)
             queue.begin(db, "token")
 
-    def submit(self, db, index, model=None, tests=None, task=None):
+    def submit(self, db, index, model=None, tests=None, task=None, phase="development"):
         key = f"op{index}"
         task = task or f"task{index}"
         if tests:
             args = SimpleNamespace(db=self.path, task=task, attempt=key, plan=1,
-                                   model=model, allow_file=["private-file.py"], test=tests)
+                                   model=model, allow_file=["private-file.py"], test=tests, phase=phase)
             edit_jobs.submit(db, args, "private-prompt", "a" * 40)
         else:
             queue.submit(db, task, 1, key, None, "private-prompt", model=model)
@@ -64,6 +64,9 @@ class ForecastTests(unittest.TestCase):
         schedule = queue.show(db, key)["schedule"]
         prediction = schedule["operations"][-1]["forecast"]
         self.assertEqual(schedule["decision"]["forecast"], prediction)
+        self.assertEqual(schedule["decision"]["phase"], prediction["phase"])
+        self.assertEqual(schedule["operations"][-1]["phase"], prediction["phase"])
+        self.assertFalse(prediction["legacy_mixed"])
         self.assertIsNone(prediction["actual_seconds"])
         if not work.get("checks_only"):
             queue.opened(db, key, "thread-" + key, {}, work["model"] or "default")
@@ -97,6 +100,7 @@ class ForecastTests(unittest.TestCase):
         with ledger.session(self.path) as db:
             one = self.submit(db, 0)
             cold = self.start(db, one, 0)
+            self.assertIsNone(cold["phase"])
             self.assertEqual((cold["estimate_seconds"], cold["samples"], cold["basis"]),
                              (None, 0, "cold_start"))
             self.assertIsNone(cold["low_seconds"])
@@ -133,31 +137,155 @@ class ForecastTests(unittest.TestCase):
                          (10, 8, 20))
         self.assertNotIn("private-", json.dumps(result))
 
-    def test_repair_uses_completed_edit_but_not_its_failed_test(self):
+    def test_new_attempt_is_development_unless_marked_as_repair(self):
         self.initialize()
         with ledger.session(self.path) as db:
             specs = ["pytest:tests/private-test.py"]
             initial = self.submit(db, 0, "model", specs)
-            self.start(db, initial, 0)
+            self.assertEqual(self.start(db, initial, 0)["phase"], "development")
             self.finish(db, initial, 7)
             pending, = forecast.report(db)["queued"]
             self.assertEqual((pending["kind"], pending["profiles"]), ("test", ["pytest"]))
+            self.assertIsNone(pending["phase"])
             self.assertIsNone(self.start(db, initial, 8)["estimate_seconds"])
             self.finish(db, initial, 14, "failed")
             db.stop(initial)
-            repair = self.submit(db, 1, "model", specs, task="task0")
+            second = self.submit(db, 1, "model", specs, task="task0")
             queued, = forecast.report(db)["queued"]
             self.assertEqual(queued["forecast"]["estimate_seconds"], 7)
-            before = self.start(db, repair, 20)
+            before = self.start(db, second, 20)
             self.assertEqual((before["basis"], before["samples"], before["estimate_seconds"]),
-                             ("kind_model", 1, 7))
-            self.finish(db, repair, 28)
-            self.assertIsNone(self.start(db, repair, 30)["estimate_seconds"])
-            self.finish(db, repair, 32, "passed")
+                             ("kind_phase_model", 1, 7))
+            self.finish(db, second, 28)
+            self.assertIsNone(self.start(db, second, 30)["estimate_seconds"])
+            self.finish(db, second, 32, "passed")
             report = forecast.report(db)
             self.assertNotIn("private-", json.dumps(report))
             checks = next(g for g in report["groups"] if g["kind"] == "test")
             self.assertEqual((checks["next"]["samples"], checks["next"]["estimate_seconds"]), (1, 2))
+            self.assertIsNone(checks["next"]["phase"])
+
+    def test_manual_repairs_do_not_borrow_development_or_other_model_samples(self):
+        self.initialize()
+        specs = ["tests/test_value.py"]
+        with ledger.session(self.path) as db:
+            self.seed(db, 0, stamp(0), stamp(30), kind="edit", tests=specs)
+            manual = self.submit(db, 1, "chosen", specs, phase="repair")
+            self.assertEqual(forecast.phase_for(db, manual), "repair")
+            queued, = forecast.report(db)["queued"]
+            self.assertEqual((queued["kind"], queued["phase"]), ("edit", "repair"))
+            self.assertIsNone(queued["forecast"]["estimate_seconds"])
+            self.assertEqual(self.start(db, manual, 40), queued["forecast"])
+            self.finish(db, manual, 43)
+            self.assertIsNone(self.start(db, manual, 45)["phase"])
+            self.finish(db, manual, 50, "passed")
+            keys = {
+                "dev": forecast.signature("edit", None),
+                "repair": forecast.signature("edit", None, phase="repair"),
+                "other": forecast.signature("edit", "other", phase="repair"),
+                "review": forecast.signature("review", "chosen", phase="repair"),
+            }
+            rows = forecast.predict(db, keys, stamp(55))
+            self.assertEqual({name: row["estimate_seconds"] for name, row in rows.items()},
+                             dict(dev=30, repair=3, other=None, review=None))
+            self.assertEqual(rows["repair"]["basis"], "kind_phase")
+            second = self.submit(db, 2, "chosen", specs, phase="repair")
+            before = self.start(db, second, 55)
+            self.assertEqual((before["basis"], before["samples"], before["estimate_seconds"]),
+                             ("kind_phase_model", 1, 3))
+            self.finish(db, second, 59)
+            self.assertEqual(self.start(db, second, 60)["estimate_seconds"], 5)
+            self.finish(db, second, 66, "passed")
+            result = forecast.report(db)
+            groups = {g["phase"]: g for g in result["groups"]}
+            self.assertEqual(groups["development"]["next"]["estimate_seconds"], 30)
+            self.assertEqual(groups["repair"]["next"]["estimate_seconds"], 3.5)
+            self.assertEqual((groups["repair"]["scored"], groups["repair"]["mae_seconds"]), (1, 1))
+            self.assertEqual(groups[None]["kind"], "test")
+            self.assertEqual(result["legacy_mixed"]["recorded"], 0)
+
+    def test_readonly_bb43d05_split_preserves_original_pooled_errors_after_upgrade(self):
+        with patch.object(forecast, "setup"):
+            self.initialize()
+        specs = ["tests/test_value.py"]
+        with ledger.session(self.path) as db:
+            db.db.execute("""CREATE TABLE dispatch_forecasts (
+                operation INTEGER PRIMARY KEY REFERENCES dispatch_operations(id),
+                estimate_seconds REAL, samples INTEGER NOT NULL, basis TEXT NOT NULL,
+                low_seconds REAL, high_seconds REAL, actual_seconds REAL, absolute_error_seconds REAL)""")
+            dev = self.seed(db, 0, stamp(0), stamp(10), kind="edit", tests=specs)
+            fix = self.seed(db, 1, stamp(10), stamp(12), kind="edit", tests=specs)
+            pending = self.submit(db, 2, "chosen", specs)
+            db.db.execute("DROP TABLE edit_phases")
+            db.db.executemany("""INSERT INTO edit_repairs(attempt,root,parent,generation,maximum)
+                VALUES(?,?,?,?,2)""", [(dev, dev, None, 0), (fix, dev, dev, 1), (pending, dev, fix, 2)])
+            for key, estimate, actual in ((dev, 20, 10), (fix, 10, 2)):
+                prior = dict(estimate_seconds=estimate, samples=1, basis="kind_model",
+                             low_seconds=None, high_seconds=None, actual_seconds=actual,
+                             absolute_error_seconds=abs(actual - estimate))
+                db.db.execute("""INSERT INTO dispatch_forecasts SELECT id,?,1,'kind_model',NULL,NULL,?,?
+                    FROM dispatch_operations WHERE attempt=?""", (estimate, actual, abs(actual - estimate), key))
+                db.db.execute("INSERT INTO dispatch_policy(attempt,decision) VALUES(?,?)",
+                              (key, json.dumps(dict(kind="edit", decision="start", forecast=prior))))
+                db.db.execute("UPDATE edits SET stage='failed',snapshot=? WHERE attempt=?", ("c" * 40, key))
+                db.db.execute("UPDATE dispatch_jobs SET limits=? WHERE attempt=?",
+                              (json.dumps({"limit_mode": "portable"}), key))
+        with ledger.session(self.path, readonly=True) as db:
+            self.assertEqual(forecast.phase_for(db, dev), "development")
+            self.assertEqual(forecast.phase_for(db, fix), "repair")
+            report = forecast.report(db)
+            self.assertEqual((report["operations"], report["recorded"], report["scored"]), (2, 0, 0))
+            self.assertIsNone(report["mae_seconds"])
+            self.assertEqual((report["legacy_mixed"]["scored"], report["legacy_mixed"]["mae_seconds"]),
+                             (2, 9))
+            groups = {g["phase"]: g for g in report["groups"]}
+            self.assertEqual(groups["development"]["next"]["estimate_seconds"], 10)
+            self.assertEqual(groups["repair"]["next"]["estimate_seconds"], 2)
+            self.assertEqual(groups["repair"]["legacy_mixed"]["mae_seconds"], 8)
+            queued, = report["queued"]
+            self.assertEqual((queued["phase"], queued["forecast"]["estimate_seconds"]), ("repair", 2))
+            old = operations.describe(db, fix)
+            self.assertEqual(old["decision"]["forecast"], old["operations"][0]["forecast"])
+            self.assertTrue(old["decision"]["forecast"]["legacy_mixed"])
+            self.assertEqual(old["operations"][0]["forecast"]["estimate_seconds"], 10)
+            self.assertIsNone(forecast.annotate_decision(None, "repair"))
+            self.assertEqual(forecast.annotate_decision(dict(old["decision"]), "repair"), old["decision"])
+            self.assertIsNone(forecast.annotate_decision({"kind": "test"}, "repair")["phase"])
+            self.assertEqual(db.db.total_changes, 0)
+        with ledger.session(self.path) as db:
+            operations.setup(db)
+            operations.setup(db)
+            self.assertEqual(forecast.report(db), report)
+            self.assertEqual(operations.describe(db, fix), old)
+            self.assertEqual(self.start(db, pending, 20), queued["forecast"])
+            self.finish(db, pending, 24)
+            upgraded = forecast.report(db)
+            self.assertEqual((upgraded["scored"], upgraded["mae_seconds"]), (1, 2))
+            self.assertEqual(upgraded["legacy_mixed"], report["legacy_mixed"])
+            self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], 3)
+
+    def test_phase_resolution_is_batched_and_generation_overrides_default(self):
+        self.initialize()
+        specs = ["tests/test_value.py"]
+        with ledger.session(self.path) as db:
+            for i in range(20):
+                root = self.seed(db, i, stamp(0), stamp(11), tests=specs, kind="edit")
+                child = self.submit(db, i + 20, "chosen", specs)
+                db.db.executemany("""INSERT INTO edit_repairs(attempt,root,parent,generation,maximum)
+                    VALUES(?,?,?,?,1)""", [(root, root, None, 0), (child, root, root, 1)])
+            sql = []
+            db.db.set_trace_callback(sql.append)
+            try:
+                with patch.object(forecast, "phase_for", side_effect=AssertionError("per-row lookup")):
+                    report = forecast.report(db)
+                    self.assertIsNone(operations.next_operation(db, self.args, None))
+            finally:
+                db.db.set_trace_callback(None)
+            self.assertEqual(len(report["queued"]), 20)
+            self.assertTrue(all(q["phase"] == "repair" and q["forecast"]["samples"] == 0
+                                for q in report["queued"]))
+            self.assertEqual(sum("FROM dispatch_operations o JOIN dispatch_jobs j" in q for q in sql), 2)
+            self.assertNotIn("private-", json.dumps(report))
 
     def test_legacy_observations_are_available_before_upgrade_without_invented_scores(self):
         with patch.object(forecast, "setup"):

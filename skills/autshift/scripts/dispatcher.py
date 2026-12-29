@@ -73,6 +73,8 @@ def cli():
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
     edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
     checks(edit)
+    edit.add_argument("--phase", choices=("development", "repair"), default="development",
+                      help="duration history for this edit, independent of automatic repair permission")
     edit.add_argument("--max-repairs", type=int, choices=range(4), default=0,
                       help="additional fresh edit attempts after test_failed (default 0)")
     edit.add_argument("--repair-file", type=Path,
@@ -98,6 +100,8 @@ def cli():
         worker.add_argument("--usage", action="store_true", help="record first-turn token counts if available")
         worker.add_argument("--allow-edits", action="store_true",
                             help="enable isolated edits and run approved tests as this user")
+        worker.add_argument("--drain", action="store_true",
+                            help="exit as soon as the queue empties, keeping --idle for deferred work")
         worker.add_argument("--idle", type=int, default=60, help="exit after N idle seconds")
         if action == "serve":
             worker.add_argument("--token", help=argparse.SUPPRESS)
@@ -268,9 +272,9 @@ def execute(args, work):
             with ledger.session(args.db) as store:
                 queue.bind(store, attempt, thread, turn)
             stage = "wait"
-            result = client.wait(thread, turn, args.timeout,
-                                 lambda: queue.consume(args.db, attempt),
-                                 lambda action: queue.acknowledge(args.db, attempt, action))
+            with queue.control_reader(args.db, attempt) as control:
+                result = client.wait(thread, turn, args.timeout, control,
+                                     lambda action: queue.acknowledge(args.db, attempt, action))
             if work.get("diagnose") and result["status"] == "completed" and result.get("timed_out"):
                 import repair
                 with ledger.session(args.db) as store:
@@ -318,6 +322,7 @@ def dispatch_loop(args, token):
     pending = set()
     readings = None
     refresh_at = 0
+    drain = getattr(args, "drain", False)
     draining = False
     deadline = time.monotonic() + args.idle
     with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="autshift") as pool:
@@ -333,6 +338,8 @@ def dispatch_loop(args, token):
                             WHERE j.state='queued' OR e.stage='waiting' LIMIT 1""").fetchone()
                         gpu = any("vram_mib" in t["resources"] for t in store.plan["tasks"])
                     if not ready:
+                        if drain and not pending:
+                            return "empty"
                         break
                     readings = operations.snapshot(args, gpu)
                     refresh_at = time.monotonic() + 1
@@ -341,10 +348,13 @@ def dispatch_loop(args, token):
                                       slots, getattr(args, "allow_edits", False),
                                       adaptive=args if adaptive else None, readings=readings,
                                       **quota_options(args))
+                    empty = work is None and drain and not pending and not queue.outstanding(store)
                 if work == "shutdown":
                     draining = True
                     break
                 if work is None:
+                    if empty:
+                        return "empty"
                     break
                 assigned = copy(per_job)
                 if adaptive:
@@ -358,10 +368,12 @@ def dispatch_loop(args, token):
                 for future in done:
                     future.result()
                 deadline = time.monotonic() + args.idle
-            elif draining or time.monotonic() >= deadline:
-                break
+            elif draining:
+                return "shutdown"
+            elif (remaining := deadline - time.monotonic()) <= 0:
+                return "idle"
             else:
-                time.sleep(0.35)
+                time.sleep(min(0.35, remaining))
 
 
 def prepare_queue(store, args):
@@ -378,8 +390,9 @@ def serve(args):
             if not args.token:
                 queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
             queue.begin(store, token)
+        reason = "error"
         try:
-            dispatch_loop(args, token)
+            reason = dispatch_loop(args, token)
         except ledger.Conflict as exc:
             with ledger.session(args.db) as store:
                 store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
@@ -387,8 +400,8 @@ def serve(args):
         finally:
             with ledger.session(args.db) as store:
                 store.db.execute("UPDATE dispatcher SET pid=NULL WHERE token=?", (token,))
-                store.log("dispatcher_exit")
-    return {"state": "stopped"}
+                store.log("dispatcher_exit", reason=reason)
+    return {"state": "stopped"} | ({"exit_reason": reason} if getattr(args, "drain", False) else {})
 
 
 def launch(args):
@@ -397,11 +410,12 @@ def launch(args):
     with queue.exclusive(args.db), ledger.session(args.db) as store:
         prepare_queue(store, args)
         queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
+        after = store.db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
     host = background.launch(str(args.db), str(args.codex), str(args.cwd),
                              args.cpu_percent, args.memory_mib, args.timeout, args.idle, token,
                              args.jobs, args.allow_edits, portable=getattr(args, "portable", False),
                              **quota_options(args),
-                             **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib")
+                             **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib", "drain")
                                 if getattr(args, k, None)})
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -410,6 +424,15 @@ def launch(args):
         if info["token"] == token and info["pid"] is not None:
             return {"state": "started", "pid": info["pid"]}
         if host.poll() is not None:
+            # A finite empty batch may exit before the first readiness poll.
+            # Reopen the ledger after exit so an earlier read cannot miss its receipt.
+            if getattr(args, "drain", False) and host.returncode == 0:
+                with ledger.session(args.db, readonly=True) as store:
+                    info = queue.service(store)
+                    row = store.db.execute("""SELECT details FROM events WHERE seq>?
+                        AND action='dispatcher_exit' ORDER BY seq DESC LIMIT 1""", (after,)).fetchone()
+                    if row and info["token"] == token and info["pid"] is None:
+                        return {"state": "stopped", "exit_reason": json.loads(row[0])["reason"]}
             raise RuntimeError(f"dispatcher exited ({host.returncode}); inspect status")
         time.sleep(0.1)
     raise RuntimeError("startup unconfirmed; inspect status before retrying")

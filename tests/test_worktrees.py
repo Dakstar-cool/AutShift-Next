@@ -17,6 +17,22 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class PathTests(unittest.TestCase):
+    def test_batch_checks_order_framing_and_full_objects(self):
+        first, second = "a" * 40, "b" * 40
+        body = b"tree " + b"c" * 40 + b"\n\nmessage\n\nparent fake\n"
+
+        def frame(oid):
+            return f"{oid} commit {len(body)}\n".encode() + body + b"\n"
+
+        left, right = frame(first), frame(second)
+        with patch.object(wt, "_git", return_value=left + right) as read:
+            self.assertTrue(wt.same_tree(Path.cwd(), first, second))
+            self.assertEqual(read.call_count, 1)
+        for bad in (right + left, left, left + right[:-1], left + right + left,
+                    left + right.replace(b"commit", b"blob")):
+            with self.subTest(frame=bad), patch.object(wt, "_git", return_value=bad), self.assertRaises(ValueError):
+                wt.same_tree(Path.cwd(), first, second)
+
     def test_exact_paths_only(self):
         names = ["src/file.py", "docs/Δ release.md", ".gitignore"]
         self.assertEqual(wt.validate_paths(names), names)
@@ -33,6 +49,13 @@ class PathTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "requires Git")
 class WorktreeTests(unittest.TestCase):
+    def bounded(self, maximum, operation, *args):
+        """Count real coordinator launches without asserting host-dependent timings."""
+        with patch.object(subprocess, "run", wraps=subprocess.run) as launches:
+            result = operation(*args)
+        self.assertLessEqual(launches.call_count, maximum, operation.__name__)
+        return result
+
     def git(self, *args, cwd=None):
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Tester",
@@ -78,13 +101,13 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(wt._plain(checkout), (parent / "worker").resolve())
 
     def save(self, target, name, body):
-        wt.create(self.repo, target, self.rev)
+        self.bounded(14, wt.create, self.repo, target, self.rev)
         path = target / name
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(body)
-        result = wt.snapshot(self.repo, target, self.rev, [name])
+        result = self.bounded(27, wt.snapshot, self.repo, target, self.rev, [name])
         self.assertEqual(result["files"], [name])
-        self.assertEqual(wt.base(target), result["commit"])
+        self.assertEqual(self.bounded(5, wt.base, target), result["commit"])
         return result["commit"]
 
     def test_detached_workers_integration_and_create_only_publication(self):
@@ -95,13 +118,14 @@ class WorktreeTests(unittest.TestCase):
                                     "GIT_AUTHOR_NAME": "private name"}):
             first = self.save(self.worker, "main.txt", b"changed\n")
             second = self.save(self.top / "other", "src/new file.txt", b"new\n")
-            commit = wt.integrate(self.repo, self.candidate, self.rev, [first, second])
+            self.bounded(14, wt.verify_saved, self.repo, self.worker, self.rev, first)
+            commit = self.bounded(39, wt.integrate, self.repo, self.candidate, self.rev, [first, second])
             self.assertEqual(wt.base(self.candidate), commit)
             self.assertEqual((self.candidate / "main.txt").read_bytes(), b"changed\n")
             self.assertEqual((self.candidate / "src/new file.txt").read_bytes(), b"new\n")
             self.assertEqual(self.git("show", "-s", "--format=%an %P", commit), "AutShift " + self.rev)
             self.assertIsNone(wt.branch_head(self.repo, "demo"))
-            self.assertEqual(wt.publish(self.repo, self.candidate, self.rev, commit, "demo"),
+            self.assertEqual(self.bounded(18, wt.publish, self.repo, self.candidate, self.rev, commit, "demo"),
                              "refs/heads/autshift/demo")
             self.assertEqual(wt.branch_head(self.repo, "demo"), commit)
             self.assertEqual(wt.confirm_descendant(self.candidate, self.rev, commit), self.rev)
@@ -200,7 +224,7 @@ class WorktreeTests(unittest.TestCase):
     def test_wrong_parent_and_cherry_pick_conflict_preserve_source(self):
         left = self.save(self.worker, "main.txt", b"left\n")
         right = self.save(self.top / "other", "main.txt", b"right\n")
-        for commits in ([], [self.rev], [left, left], ["HEAD"]):
+        for commits in ([], [self.rev], [left, self.rev], [left, left], ["HEAD"]):
             with self.subTest(commits=commits), self.assertRaises(ValueError):
                 wt.integrate(self.repo, self.candidate, self.rev, commits)
         self.assertFalse(self.candidate.exists())

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+import forecast
 import ledger
 import operations
 import repair
@@ -128,6 +129,12 @@ def pending_integrations(store):
         return []
     return [dict(row) for row in store.db.execute(
         "SELECT branch,stage FROM integrations WHERE stage NOT IN ('failed','integrated')")]
+
+
+def outstanding(store):
+    """Deferred work and saved snapshots still belong to a finite batch."""
+    return store.db.execute("""SELECT 1 FROM dispatch_jobs
+        WHERE state IN ('queued','starting','running','uncertain') LIMIT 1""").fetchone() is not None
 
 
 def reserve(store, token, *, adaptive=False):
@@ -311,10 +318,29 @@ def request(store, attempt, instruction=None):
     return {"state": "requested"}
 
 
-def consume(path, attempt):
+@contextmanager
+def control_reader(path, attempt):
+    """Reuse a read-only connection for one turn, with no transaction between polls."""
     with ledger.session(path, readonly=True) as store:
-        if job(store, attempt)["delivery"] != "pending":
+        store.db.commit()  # Release the session's initial snapshot before waiting for control.
+
+        def poll():
+            row = store.db.execute("SELECT delivery FROM dispatch_jobs WHERE attempt=?", (attempt,)).fetchone()
+            if row is None:
+                raise ledger.Conflict("unknown queued attempt")
+            if row["delivery"] == "pending":
+                return _claim_control(path, attempt)
             return None
+
+        yield poll
+
+
+def consume(path, attempt):
+    with control_reader(path, attempt) as poll:
+        return poll()
+
+
+def _claim_control(path, attempt):
     with ledger.session(path) as store:
         row = job(store, attempt)
         if row["delivery"] != "pending":
@@ -354,6 +380,7 @@ def show(store, attempt=None):
         edit = store.edit(attempt)
         if edit:
             data["edit"] = dict(edit)
+            data["edit"]["phase"] = forecast.phase_for(store, attempt)
             for name in ("paths", "tests", "files", "checks"):
                 if edit[name] is not None:
                     data["edit"][name] = json.loads(edit[name])
@@ -368,9 +395,16 @@ def show(store, attempt=None):
            WHERE a.plan=? ORDER BY j.seq""", (store.version,))
     jobs = [dict(row) for row in rows]
     if store.db.execute("PRAGMA user_version").fetchone()[0] == ledger.TEAM_SCHEMA:
-        stages = dict(store.db.execute("SELECT attempt,stage FROM edits"))
+        phase = forecast.phase_sql(store)
+        stages = {row["attempt"]: row for row in store.db.execute(f"""
+            SELECT j.attempt,e.stage,{phase} AS phase FROM dispatch_jobs j
+            JOIN edits e ON e.attempt=j.attempt JOIN attempts a ON a.id=j.attempt
+            WHERE a.plan=?""", (store.version,))}
         for item in jobs:
-            item["edit_stage"] = stages.get(item["attempt"])
+            stage = stages.get(item["attempt"])
+            item["edit_stage"] = stage["stage"] if stage else None
+            if stage:
+                item["phase"] = stage["phase"]
     if repair.available(store):
         links = {r["attempt"]: r for r in store.db.execute(
             """SELECT r.attempt,r.root,r.generation,r.maximum,r.reason FROM edit_repairs r
@@ -385,7 +419,8 @@ def show(store, attempt=None):
             (store.version,))}
         for item in jobs:
             if policy := policies.get(item["attempt"]):
+                decision = json.loads(policy["decision"]) if policy["decision"] else None
                 item.update(paused=bool(policy["paused"]), priority=policy["priority"],
-                            decision=json.loads(policy["decision"]) if policy["decision"] else None)
+                            decision=forecast.annotate_decision(decision, item.get("phase")))
     return {"pid": info["pid"], "draining": bool(info["shutdown"]), "error": info["error"],
             "jobs": jobs, "pending_integrations": pending_integrations(store)}

@@ -2,6 +2,7 @@
 """Local, detached Git candidates for trusted projects. Never clean up user files."""
 
 from functools import wraps
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -101,15 +102,13 @@ def _plain(path):
 
 def _check_config(root):
     if _git(root, "config", "--name-only", "--get-regexp",
-            r"^(filter\..*\.(smudge|clean|process)|merge\..*\.driver)$", missing=True):
+            sources.WORKTREE_DRIVERS, missing=True):
         raise ValueError("external Git filters or merge drivers are unsupported")
 
 
 @_safe
 def base(repo: Path) -> str:
-    root = _plain(repo)
-    _check_config(root)
-    return sources.git_candidate(root)
+    return sources.git_candidate(_plain(repo), for_edit=True)
 
 
 def _source(repo, revision):
@@ -145,11 +144,12 @@ def _linked(root, target, revision):
     back = _plain(admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
     if _plain(admin / back) != pointer:
         raise ValueError("worktree back-pointer mismatch")
+    # --symbolic-full-name prints HEAD itself only in the detached case.
     actual = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir",
-                  "--show-toplevel", "HEAD^{commit}").decode("utf-8").splitlines()
-    if (len(actual) != 3 or _plain(actual[0]) != common_dir
-            or _plain(actual[1]) != target or actual[2] != revision
-            or _git(target, "symbolic-ref", "--quiet", "HEAD", missing=True) is not None):
+                  "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD"
+                  ).decode("utf-8").splitlines()
+    if (len(actual) != 4 or _plain(actual[0]) != common_dir
+            or _plain(actual[1]) != target or actual[2:] != [revision, "HEAD"]):
         raise ValueError("expected the original detached worktree and revision")
 
 
@@ -199,11 +199,15 @@ def _changes(before, after):
 
 @_safe
 def create(repo: Path, target: Path, revision: str) -> None:
-    root, target = _plain(repo), _plain(target)
+    root = _source(repo, revision)
+    _manifest(root, revision)
+    _checkout(root, _plain(target), revision)
+
+
+def _checkout(root, target, revision):
+    """Create the detached checkout after validating the source and its immutable tree."""
     if target.is_relative_to(root) or os.path.lexists(target):
         raise ValueError("expected a new worktree outside the source checkout")
-    _source(root, revision)
-    _manifest(root, revision)
     target.mkdir(parents=True, exist_ok=False)
     _git(root, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
     _linked(root, target, revision)
@@ -248,21 +252,31 @@ def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
     return _commit(root, target, revision, before, changed, "AutShift worker snapshot")
 
 
-def _commit_info(root, commit):
-    """Read the actual object, without history rewriting by shallow boundaries or grafts."""
-    oid = _oid(commit).encode("ascii")
-    raw = _git(root, "cat-file", "--batch", data=oid + b"\n")
-    header, _, body = raw.partition(b"\n")
-    if header.split()[:2] != [oid, b"commit"] or not body.startswith(b"tree "):
-        raise ValueError("expected an existing commit object")
-    fields = body.partition(b"\n\n")[0].split(b"\n")
-    tree = _oid(fields[0][5:].decode("ascii"))
-    return tree, [line[7:] for line in fields if line.startswith(b"parent ")]
+def _commit_info(root, commits):
+    """Batch raw immutable objects, without history rewriting by shallow boundaries or grafts."""
+    oids = [_oid(commit).encode("ascii") for commit in commits]
+    stream = BytesIO(_git(root, "cat-file", "--batch", data=b"\n".join(oids) + b"\n"))
+    result = []
+    for oid in oids:
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"commit"] or not header[2].isdigit():
+            raise ValueError("expected an existing commit object")
+        # A message can contain arbitrary newlines and apparent object headers.
+        size = int(header[2])
+        body = stream.read(size)
+        if len(body) != size or stream.read(1) != b"\n" or not body.startswith(b"tree "):
+            raise ValueError("invalid commit object")
+        fields = body.partition(b"\n\n")[0].split(b"\n")
+        tree = _oid(fields[0][5:].decode("ascii"))
+        result.append((tree, [line[7:] for line in fields if line.startswith(b"parent ")]))
+    if stream.read(1):
+        raise ValueError("unexpected additional Git object")
+    return result
 
 
-def _direct_child(root, revision, commit):
-    _, parents = _commit_info(root, commit)
-    if parents != [_oid(revision).encode("ascii")]:
+def _direct_children(root, revision, commits):
+    expected = [_oid(revision).encode("ascii")]
+    if any(parents != expected for _, parents in _commit_info(root, commits)):
         raise ValueError("candidate must have only the expected base parent")
 
 
@@ -270,7 +284,8 @@ def _direct_child(root, revision, commit):
 def same_tree(repo: Path, left: str, right: str) -> bool:
     """Compare two complete commit trees, ignoring messages, timestamps and parents."""
     root = _plain(repo)
-    return _commit_info(root, left)[0] == _commit_info(root, right)[0]
+    first, second = _commit_info(root, [left, right])
+    return first[0] == second[0]
 
 
 @_safe
@@ -281,7 +296,7 @@ def create_repair(repo: Path, target: Path, revision: str, commit: str, paths: l
     if (target.is_relative_to(root) or os.path.lexists(target)
             or any(os.path.lexists(parent / ".git") for parent in target.parents)):
         raise ValueError("expected a new repair directory outside existing checkouts")
-    _direct_child(root, revision, commit)
+    _direct_children(root, revision, [commit])
     before, saved = _manifest(root, revision), _manifest(root, commit)
     changed = _changes(before, saved)
     if not changed or not changed <= allowed:
@@ -316,7 +331,7 @@ def create_repair(repo: Path, target: Path, revision: str, commit: str, paths: l
 def verify_saved(repo: Path, target: Path, revision: str, commit: str) -> None:
     """Revalidate an idle snapshot before the first approved check can use it."""
     root, target = _source(repo, revision), _plain(target)
-    _direct_child(root, revision, commit)
+    _direct_children(root, revision, [commit])
     _linked(root, target, commit)
     if base(target) != commit or set(_files(target)) != _manifest(target, commit).keys():
         raise ValueError("saved worktree changed while checks were queued")
@@ -328,13 +343,15 @@ def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> st
         raise ValueError("expected distinct worker commits")
     root, target = _source(repo, revision), _plain(target)
     before, allowed = _manifest(root, revision), set()
+    _direct_children(root, revision, commits)
     for commit in commits:
-        _direct_child(root, revision, commit)
         changed = _changes(before, _manifest(root, commit))
         allowed.update(validate_paths(sorted(changed)))
-    create(root, target, revision)
-    for commit in commits:
-        _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", commit)
+    # Revalidate the live checkout immediately before worktree creation. Only
+    # the manifest of the exact source object can be reused across Git calls.
+    _source(root, revision)
+    _checkout(root, _plain(target), revision)
+    _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", "--no-walk=unsorted", *commits)
     return _commit(root, target, revision, before, allowed, "AutShift integrated candidate")["commit"]
 
 
@@ -358,7 +375,7 @@ def publish(repo: Path, target: Path, revision: str, commit: str, branch: str) -
     ref = _ref(branch)
     root = _source(repo, revision)
     _linked(root, target, _oid(commit))
-    _direct_child(root, revision, commit)
+    _direct_children(root, revision, [commit])
     if base(target) != commit or branch_head(root, branch) is not None:
         raise ValueError("candidate changed or branch already exists")
     # Git accepts worktrees/<id>/HEAD for reads but not as a transaction ref.

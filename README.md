@@ -120,7 +120,11 @@ Follow the [PowerShell walkthrough](skills/autshift/references/parallel.md) to q
 
 Use [adaptive dispatch](skills/autshift/references/adaptive.md) with `--adaptive --check-jobs 1` to queue checks separately and run one batch at a time while other slots remain available for edits or reviews. This mode requires `psutil`. You can pause the next operation and resume it from the saved snapshot.
 
-To authorize [one repair after a confirmed test failure](skills/autshift/references/recovery.md), add `--max-repairs 1` to `submit-edit` and keep checks outside the editable files. The default is zero. Each repair opens a new chat on a fresh worktree with the previous changes. Review `repair.latest` before selecting an attempt for integration. Use `dispatcher.py --db PATH forecast` to see estimated operation times and measured errors from this ledger's adaptive runs.
+To authorize [one repair after a confirmed test failure](skills/autshift/references/recovery.md), add `--max-repairs 1` to `submit-edit` and keep checks outside the editable files. The default is zero. Each repair opens a new chat on a fresh worktree with the previous changes. Review `repair.latest` before selecting an attempt for integration.
+
+Use `start --drain` or `serve --drain` to exit as soon as the [batch finishes](skills/autshift/references/recovery.md#finish-a-finite-batch). Paused or deferred work still uses `--idle`. The [offline benchmark](benchmarks/dispatch_batch.py) measures local overhead without contacting Codex.
+
+`dispatcher.py --db PATH forecast` estimates operation times from adaptive runs and reports measured errors. Development and repair use separate histories. Mark a manually assigned fix with `submit-edit --phase repair`. Automatic repairs already carry that label.
 
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 

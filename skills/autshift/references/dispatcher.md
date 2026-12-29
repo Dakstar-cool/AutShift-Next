@@ -42,7 +42,9 @@ uv run --offline --python 3.12 python -I -B $worker --db $db status
 uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt a1
 ~~~
 
-Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW` and rejects paths containing percent signs. POSIX uses a new session. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW` and rejects paths containing percent signs. POSIX uses a new session. A response of `state=started` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+
+For a [finite batch](recovery.md#finish-a-finite-batch), add `--drain` to either command. The dispatcher exits immediately on an empty queue. Paused and deferred jobs still count as work and remain subject to `--idle`. A fast `start --drain` can return `state=stopped` with `exit_reason` set to `empty`, `idle` or `shutdown`. You can submit new jobs after exit.
 
 ## Linux and macOS
 
