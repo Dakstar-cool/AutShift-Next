@@ -43,7 +43,10 @@ class QuotaDispatch(unittest.TestCase):
         self.domain = root / "delegated group"
         self.quota = ["--cgroup-root", str(self.domain)]
         self.worker = ["--cwd", str(self.repo), "--codex", str(root / "codex"), *self.quota]
-        self.enterContext(patch.object(cli, "os", SimpleNamespace(name="posix")))
+        self.home = root / "codex-home"
+        self.home.mkdir()
+        simulated = SimpleNamespace(name="posix", environ={"CODEX_HOME": str(self.home)})
+        self.enterContext(patch.object(cli, "os", simulated))
         self.enterContext(patch.object(sys, "platform", "linux"))
         self.spawn = self.enterContext(patch.object(process_host, "limited_process"))
         self.proc = self.spawn.return_value.__enter__.return_value
@@ -120,6 +123,7 @@ class QuotaDispatch(unittest.TestCase):
 
     def test_start_keeps_root_in_serve_and_in_both_worker_launches(self):
         self.initialize()
+        (self.home / "config.toml").write_bytes(b"[mcp_servers.local]\nenabled=true\n")
 
         def ready(argv, **kwargs):
             with ledger.session(self.db) as store:
@@ -145,6 +149,11 @@ class QuotaDispatch(unittest.TestCase):
             with cli.worker(args) as (proc, _):
                 self.assertIs(proc, self.proc)
         self.assertEqual(self.spawn.call_count, 3)
+        first, retry = self.spawn.call_args_list[1:]
+        for invocation in (first, retry):
+            self.assertIn("mcp_servers.local.enabled=false", invocation.args[0])
+        self.assertNotIn("mcp_servers.docs.enabled=false", first.args[0])
+        self.assertIn("mcp_servers.docs.enabled=false", retry.args[0])
         for invocation in self.spawn.call_args_list:
             self.assertEqual(invocation.kwargs["cgroup_root"], self.domain)
 
