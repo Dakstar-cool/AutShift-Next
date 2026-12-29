@@ -91,9 +91,10 @@ sudo -n chown 1001 "$slice/cgroup.procs"
 sudo -n install -d -m 700 -o 1001 /opt/autshift
 GUEST
 
-# Copy exactly the probe and its two runtime modules through SSH stdin.
-COPYFILE_DISABLE=1 tar -cf - tests/probe_limits.py skills/autshift/scripts/process_host.py \
-    skills/autshift/scripts/linux_quota.py | guest /bin/tar -xf - -C /opt/autshift
+# Copy only the trusted runtime and probes through SSH stdin.
+COPYFILE_DISABLE=1 tar -cf - tests/probe_limits.py tests/test_planning.py \
+    skills/autshift/scripts/*.py | guest /bin/tar -xf - -C /opt/autshift
+printf 'Host %s %s, emulated Linux guest %s\n' "$(uname -s)" "$(uname -m)" "$arch"
 uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
     --limactl "$limactl" --instance "$instance" --guest-probe /opt/autshift/tests/probe_limits.py \
     -- --cgroup-root /sys/fs/cgroup/user.slice/user-1001.slice/autshift-probe.service |
@@ -101,3 +102,19 @@ uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest
 jq -e '.passed == true and .unprivileged == true and .hard_limits == true
        and .limit_mode == "linux_cgroup_v2"
        and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/result.json"
+
+# Run a separate real dispatcher check in a transient user service. Keep the
+# previously delegated domain out of this command to verify the second path.
+guest /bin/bash -seu >&2 <<'GUEST'
+systemctl --user is-active default.target
+test -S "$XDG_RUNTIME_DIR/bus"
+cat /sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/cgroup.controllers
+GUEST
+uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
+    --limactl "$limactl" --instance "$instance" --systemd-user \
+    --guest-dispatcher /opt/autshift/skills/autshift/scripts/dispatcher.py -- \
+    check --cwd /opt/autshift --test tests/test_planning.py --cpu-percent 25 --memory-mib 256 |
+    tee "$stage/check.json"
+jq -e '.passed == true and .hard_limits == true and .count > 0 and .skipped == 0
+       and .limit_mode == "linux_cgroup_v2"
+       and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/check.json"

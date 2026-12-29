@@ -10,8 +10,8 @@ on:
       guest_host:
         description: Standard macOS runner to host the temporary Linux VM
         type: choice
-        options: [macos-26-intel, macos-26, macos-15]
-        default: macos-26-intel
+        options: [macos-26, macos-15, macos-26-intel]
+        default: macos-26
       chats:
         description: Run native Codex with local inference
         type: boolean
