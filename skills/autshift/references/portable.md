@@ -59,6 +59,8 @@ Use `--check` at `submit-edit` to pin the required checks and at `integrate` to 
 
 `check` prints aggregate `count` (including skips), `skipped`, `passed`, `reason`, `limit_mode` and `hard_limits`. A failed command may stop before its cases can be counted. Exit status 0 means passed, 1 means checks failed, 2 means invalid input and 4 indicates a runtime error such as a failed quota preflight. The dispatcher does not copy compiler logs or test stdout into the ledger. Diagnose failures in a trusted disposable copy.
 
+For [independent unittest files](execution.md#run-independent-unittest-files), `--test-jobs 2` can run two files concurrently within one batch. Keep the default of 1 for other profiles and for files that share mutable state. In adaptive mode `--check-jobs` sets the separate limit on concurrent batches.
+
 ## Process guarantees
 
 Select the execution mode on each `start`, `serve`, `check`, `integrate` and `retry-checks` invocation. Windows rejects both POSIX options. Linux requires exactly one. Native macOS requires `--portable`.

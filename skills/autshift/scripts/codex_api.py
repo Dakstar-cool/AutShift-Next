@@ -18,6 +18,13 @@ import time
 
 _LIMIT = 8 * 1024 * 1024
 _TERMINAL = ("completed", "failed", "interrupted")
+# Only use concrete levels advertised by the selected model. Prefer more
+# reasoning when two alternatives are equally far from the desired level.
+_EFFORT_ORDER = {
+    "low": ("low", "medium", "high"),
+    "medium": ("medium", "high", "low"),
+    "high": ("high", "medium", "low"),
+}
 # Only omit incremental display payloads. Complete items, approvals, lifecycle
 # notifications, usage and the final turn receipt still travel independently.
 _ITEM_DELTAS = (
@@ -52,9 +59,19 @@ class _InvalidCapabilities(_Rejected):
     """A matching invalid-params reply to initialize, before any work is requested."""
 
 
-def _check_effort(value):
-    if value is not None and (type(value) is not str or value not in ("low", "medium", "high")):
+def _check_effort(value, *, optional=True):
+    if optional and value is None:
+        return
+    if type(value) is not str or value not in _EFFORT_ORDER:
         raise ValueError("use low, medium or high reasoning effort")
+
+
+def _supported_efforts(entry):
+    options = entry.get("supportedReasoningEfforts")
+    if not isinstance(options, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str) for item in options):
+        return set()
+    return {item["reasoningEffort"] for item in options}
 
 
 def _seconds(value):
@@ -354,9 +371,8 @@ class Client:
         servers = config["config"].get("mcp_servers", {})
         return [key for key, cfg in servers.items() if cfg.get("enabled") is not False]
 
-    def catalog_model(self, requested=None, *, effort=None):
+    def _catalog_entry(self, requested):
         """Only select visible models reported for this account, never the global profile."""
-        _check_effort(effort)
         cursor = None
         for _ in range(10):
             page = self._rpc("model/list", {"includeHidden": False, "limit": 100, "cursor": cursor})
@@ -365,18 +381,26 @@ class Client:
                     continue
                 if (requested is None and entry.get("isDefault") is True
                         or requested is not None and entry["model"] == requested):
-                    if effort is not None:
-                        supported = entry.get("supportedReasoningEfforts")
-                        if (not isinstance(supported, list)
-                                or not all(isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str)
-                                           for item in supported)
-                                or not any(item["reasoningEffort"] == effort for item in supported)):
-                            raise RuntimeError("requested reasoning effort unavailable for the selected model")
-                    return _id(entry["model"])
+                    return _id(entry["model"]), entry
             cursor = page.get("nextCursor")
             if not cursor:
                 break
         raise RuntimeError("no matching visible model in the Codex catalog")
+
+    def catalog_model(self, requested=None, *, effort=None):
+        """An explicit effort must be supported exactly."""
+        _check_effort(effort)
+        model, entry = self._catalog_entry(requested)
+        if effort is not None and effort not in _supported_efforts(entry):
+            raise RuntimeError("requested reasoning effort unavailable for the selected model")
+        return model
+
+    def catalog_effort(self, requested=None, *, preferred):
+        """Choose the closest supported level in one lookup, or omit the override."""
+        _check_effort(preferred, optional=False)
+        model, entry = self._catalog_entry(requested)
+        supported = _supported_efforts(entry)
+        return model, next((level for level in _EFFORT_ORDER[preferred] if level in supported), None)
 
     def open(self, cwd, thread=None, *, model=None, writable=False):
         if type(writable) is not bool or (writable and thread is not None):

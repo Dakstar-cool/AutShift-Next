@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 
+import effort_policy
 import forecast
 import ledger
 import operations
 import repair
 import routing
+import test_runner
 import verify
 
 
@@ -193,9 +195,13 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
             limits = json.loads(row["limits"])
             if limits.get("limit_mode") == "linux_cgroup_v2" and not getattr(adaptive, "cgroup_root", None):
                 raise ledger.Conflict("this snapshot requires a verified Linux cgroup")
+            test_jobs = routing.options(store, row["attempt"]).get("test_jobs", 1)
+            if test_jobs > 1:
+                test_runner.validate_jobs(json.loads(edit["tests"]), test_jobs, cpu_percent, memory_mib)
             store.db.execute("UPDATE edits SET stage='checking' WHERE attempt=?", (row["attempt"],))
             store.log("worker_checks_started", row["attempt"])
             return {"attempt": row["attempt"], "edit": dict(edit), "checks_only": True,
+                    "test_jobs": test_jobs,
                     "diagnose": repair.describe(store, row["attempt"]) is not None,
                     "cpu_percent": cpu_percent, "memory_mib": memory_mib}
     else:
@@ -219,23 +225,38 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
         raise ledger.Conflict("assignment changed")
     task = current["task"]
     store.check_dependencies(task, row["candidate"])
-    need = store.tasks()[task]["resources"]
+    task_info = store.tasks()[task]
+    need = task_info["resources"]
     if adaptive is None and ("disk_mib" in need or "vram_mib" in need):
         raise ledger.Conflict("disk or GPU requirements require manual dispatch")
     check_budget(need, cpu_percent, memory_mib)
     parent = previous(store, row["resume_from"]) if row["resume_from"] else None
     edit = store.edit(attempt)
+    options = routing.options(store, attempt)
+    series = repair.describe(store, attempt) if edit else None
+    if options.get("effort") == "auto":
+        generation = series["generation"] if series else 0
+        # The generated repair message also contains a check path and boilerplate.
+        brief = row["prompt"]
+        if generation:
+            brief = store.db.execute("SELECT brief FROM edit_repairs WHERE attempt=?", (attempt,)).fetchone()[0]
+        options["recommendation"] = effort_policy.recommend(
+            brief, context=options.get("context"), edit=edit, task=task_info,
+            phase=forecast.phase_for(store, attempt) if edit else None,
+            generation=generation, continued=bool(parent))
     if edit:
         if not allow_edits:
             raise ledger.Conflict("editing requires explicit --allow-edits at launch")
+        if options.get("test_jobs", 1) > 1 and adaptive is None:
+            test_runner.validate_jobs(json.loads(edit["tests"]), options["test_jobs"], cpu_percent, memory_mib)
         store.db.execute("UPDATE edits SET stage='editing' WHERE attempt=?", (attempt,))
     store.db.execute("UPDATE dispatch_jobs SET state='starting' WHERE attempt=?", (attempt,))
     store.log("dispatch", attempt, cpu_percent=cpu_percent, memory_mib=memory_mib)
     return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "edit": dict(edit) if edit else None,
-            **routing.options(store, attempt),
-            "diagnose": bool(edit and repair.describe(store, attempt)),
+            **options,
+            "diagnose": bool(series),
             "seeds": repair.sources(store, attempt, cgroup_root, adaptive=adaptive is not None)
             if edit else [],
             "thread": parent["thread"] if parent else None,

@@ -10,7 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/autshift/scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
@@ -43,6 +43,7 @@ class RoutingTests(unittest.TestCase):
         self.closed = []
         self.on_wait = None
         self.fail_start = None
+        self.catalog_effort = lambda model, *, preferred: (model or "test", preferred)
         self.enterContext(patch.object(dispatcher, "worker", self.worker))
 
     @contextmanager
@@ -54,6 +55,7 @@ class RoutingTests(unittest.TestCase):
                                limits=dict(cpu_percent=args.cpu_percent, memory_mib=args.memory_mib),
                                poll=lambda: None, stdin=io.BytesIO(), stdout=io.BytesIO(), wait=Mock())
         client.catalog_model.return_value = "test"
+        client.catalog_effort.side_effect = self.catalog_effort
         client.enabled_servers.return_value = []
         client.usage.return_value = None
         client.open.side_effect = lambda cwd, prior, **kw: prior or f"thread{len(self.sent)}"
@@ -93,12 +95,54 @@ class RoutingTests(unittest.TestCase):
     def result(self, name):
         return dispatcher.run(self.cli("result", "--attempt", name))
 
+    def test_auto_effort_negotiates_each_review_and_records_only_labels(self):
+        selected = {"low": "low", "medium": "high", "high": None}
+        self.catalog_effort = lambda model, *, preferred: (model, selected[preferred])
+        (self.source / "security.py").write_text("# security private_source", encoding="utf-8")
+        for attempt, brief in zip("abc", ("Проверь отступы", "Check parser", "Проверь архитектуру")):
+            self.prompt.write_bytes((brief + " private_brief").encode())
+            self.submit(attempt, "--effort", "auto", "--model", "test", "--context-file", "security.py")
+        self.serve("auto", "--reuse-process")
+        client, = self.clients
+        client.catalog_model.assert_not_called()
+        self.assertEqual(client.catalog_effort.call_args_list,
+                         [call("test", preferred=tier) for tier in selected])
+        self.assertEqual([x.kwargs for x in client.start.call_args_list],
+                         [{"effort": "low"}, {"effort": "high"}, {}])
+        self.assertTrue(all("private_source" in text and "private_brief" in text for text in self.sent))
+        with ledger.session(self.db, readonly=True) as store:
+            for attempt, preferred, signal, resolution in (
+                    ("a", "low", "bounded_scope", "matched"),
+                    ("b", "medium", "data_boundary", "nearest_supported"),
+                    ("c", "high", "sensitive_change", "server_default")):
+                execution = routing.describe(store, attempt)
+                self.assertEqual(execution["effort"], "auto")
+                self.assertEqual(execution["effort_decision"],
+                                 dict(preferred=preferred, signals=[signal],
+                                      selected=selected[preferred], resolution=resolution))
+                self.assertIsNone(queue.job(store, attempt)["prompt"])
+                self.assertNotRegex(json.dumps(execution), "private_|security.py")
+            self.assertNotRegex(json.dumps(store.history(0, 100)), "private_|security.py")
+
+    def test_auto_effort_catalog_failure_never_starts_a_chat(self):
+        self.catalog_effort = RuntimeError("private_catalog_error")
+        self.submit("a", "--effort", "auto")
+        with self.assertRaisesRegex(RuntimeError, "model/RuntimeError"):
+            self.serve()
+        client, = self.clients
+        client.catalog_effort.assert_called_once_with(None, preferred="medium")
+        client.catalog_model.assert_not_called()
+        client.open.assert_not_called()
+        client.start.assert_not_called()
+        self.assertNotIn("private_catalog_error", json.dumps(self.result("a")))
+
     def test_effort_is_per_attempt_and_does_not_leak_on_reuse(self):
         self.submit("a", "--effort", "low")
         self.submit("b")
         self.assertEqual(self.result("a")["execution"]["effort"], "low")
         self.serve("auto", "--reuse-process", "--usage")
         client, = self.clients
+        client.catalog_effort.assert_not_called()
         self.assertEqual([call.kwargs for call in client.catalog_model.call_args_list],
                          [{"effort": "low"}, {}])
         self.assertEqual([call.kwargs for call in client.start.call_args_list],
@@ -107,6 +151,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(first["effort"], "low")
         self.assertNotIn("effort", second)
         for receipt in (first, second):
+            self.assertNotIn("effort_decision", receipt)
             timing = receipt["timing_ms"]
             self.assertEqual(set(timing), {"worktree", "startup", "thread", "turn", "close"})
             self.assertTrue(all(isinstance(t, (int, float)) and t >= 0 for t in timing.values()))
@@ -128,6 +173,35 @@ class RoutingTests(unittest.TestCase):
         with ledger.session(self.db) as store:
             routing.setup(store)
             self.assertTrue(routing.options(store, "a")["compact"])
+            self.assertEqual(routing.options(store, "a")["test_jobs"], 1)
+
+    def test_upgrade_preserves_existing_effort_and_defaults_to_serial_checks(self):
+        self.submit("a", "--effort", "high", edit=True)
+        with ledger.session(self.db) as store:
+            store.db.execute("ALTER TABLE dispatch_execution RENAME TO new_execution")
+            store.db.execute("""CREATE TABLE dispatch_execution (
+                attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
+                compact INTEGER NOT NULL DEFAULT 0, context TEXT, receipt TEXT, effort TEXT)""")
+            store.db.execute("""INSERT INTO dispatch_execution
+                                SELECT attempt,compact,context,receipt,effort FROM new_execution""")
+            store.db.execute("DROP TABLE new_execution")
+        before = self.result("a")["execution"]
+        self.assertEqual(before["effort"], "high")
+        self.assertNotIn("test_jobs", before)
+        self.submit("b", "--effort", "auto", "--test-jobs", "2", "--check", "tests/test_more.py", edit=True)
+        self.assertEqual(self.result("a")["execution"], before)
+        self.assertEqual(self.result("b")["execution"]["test_jobs"], 2)
+        with ledger.session(self.db) as store:
+            routing.setup(store)
+            self.assertEqual(routing.options(store, "a")["test_jobs"], 1)
+            self.assertEqual(routing.options(store, "b")["effort"], "auto")
+
+    def test_queue_uses_repair_phase_for_auto_edit(self):
+        self.submit("a", "--effort", "auto", "--phase", "repair", edit=True)
+        with ledger.session(self.db) as store:
+            queue.reserve(store, "host")
+            work = queue.take(store, "host", 25, 1024, allow_edits=True)
+            self.assertEqual(work["recommendation"], dict(preferred="medium", signals=["repair"]))
 
     def test_phase_measurements_are_elapsed_intervals(self):
         actual = routing.timing(10, 1000010, 3000010, 6000010, 10000010, 15000010)

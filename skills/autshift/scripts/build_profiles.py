@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 
 import native_profiles
 import process_host
+import unittest_paths
 
 
 # Only these profiles identify exact test inputs and distinguish observed failures.
@@ -46,13 +47,7 @@ def parse(spec: str) -> Profile:
         return Profile(spec, _MANIFESTS[spec])
     kind, sep, target = spec.partition(":")
     if not sep or kind == "unittest":
-        name = target if sep else spec
-        if re.fullmatch(r"tests/(?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_-]+\.py", name):
-            if not any(_DEVICE.fullmatch(p) for p in name.split("/")):
-                return Profile("unittest", (name,))
-            raise ValueError("invalid device name")
-        else:
-            raise ValueError("expected tests/.../test_name.py or a named check")
+        return Profile("unittest", (unittest_paths.parse(spec),))
     if kind == "gradle":
         task = _GRADLE.fullmatch(target)
         if task and not any(_DEVICE.fullmatch(p) for p in task["modules"].split(":")):

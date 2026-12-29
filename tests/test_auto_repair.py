@@ -27,6 +27,7 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 TEST = "tests/test_value.py"
+TYPE_TEST = "tests/test_type.py"
 SPEC = """import unittest
 import value
 
@@ -52,6 +53,9 @@ class Repairs(unittest.TestCase):
         self.hint.write_bytes(b"Preserve API and fix the numeric value.")
         (self.repo / "tests").mkdir(parents=True)
         (self.repo / TEST).write_text(SPEC, encoding="utf-8")
+        (self.repo / TYPE_TEST).write_bytes(
+            b"import value, unittest\nclass Test(unittest.TestCase):\n"
+            b"    def test_type(self): self.assertIs(type(value.N), int)\n")
         (self.repo / "value.py").write_bytes(b"N = 0\n")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")
@@ -80,6 +84,7 @@ class Repairs(unittest.TestCase):
 
     def run_workers(self, values, adaptive=True):
         turns = []
+        self.efforts = []
 
         @contextmanager
         def worker(args):
@@ -87,13 +92,15 @@ class Repairs(unittest.TestCase):
             proc = SimpleNamespace(limits=dict(cpu_percent=args.cpu_percent, memory_mib=args.memory_mib),
                                    stdin=SimpleNamespace(close=lambda: None), wait=lambda timeout: 0)
 
-            def start(thread, prompt):
+            def start(thread, prompt, *, effort=None):
+                self.efforts.append(effort)
                 src = args.cwd / "value.py"
                 turns.append((args.cwd, prompt, src.read_text()))
                 src.write_bytes(f"N = {values[index]}\n".encode())
                 return "turn-" + str(index)
 
             yield proc, SimpleNamespace(catalog_model=lambda m: m, start=start,
+                                        catalog_effort=lambda m, *, preferred: (m, preferred),
                                         open=lambda *a, **kw: "thread-" + str(index),
                                         wait=lambda *a: {"status": "completed", "text": "edited"})
 
@@ -110,9 +117,13 @@ class Repairs(unittest.TestCase):
         return turns
 
     def test_real_failure_new_checkout_full_retest_and_integration(self):
-        self.submit("--max-repairs", "1", "--repair-file", str(self.hint), "--check-memory-mib", "1024")
+        self.submit("--max-repairs", "1", "--repair-file", str(self.hint), "--check-memory-mib", "1024",
+                    "--check", TYPE_TEST, "--test-jobs", "2", "--effort", "auto")
         dispatcher.run(self.parse("priority", "--attempt", "first", "--level", "3"))
-        first, second = self.run_workers([1, 2])
+        with patch.object(test_runner, "run", wraps=test_runner.run) as checks:
+            first, second = self.run_workers([1, 2])
+        self.assertEqual(self.efforts, ["low", "medium"])
+        self.assertEqual([call.kwargs.get("test_jobs") for call in checks.call_args_list], [2, 2])
         self.assertNotEqual(first[0], second[0])
         self.assertEqual(first[2], "N = 0\n")
         self.assertEqual(second[2], "N = 1\n")
@@ -126,6 +137,12 @@ class Repairs(unittest.TestCase):
         self.assertEqual(old["repair"]["reason"], "superseded")
         key = old["repair"]["latest"]
         latest = self.result(key)
+        for item, level in zip((old, latest), self.efforts, strict=True):
+            execution = item["execution"]
+            self.assertEqual((execution["effort"], execution["test_jobs"]), ("auto", 2))
+            self.assertEqual(execution["effort_decision"]["selected"], level)
+            self.assertEqual(item["edit"]["checks"]["count"], 2)
+        self.assertIn("repair", latest["execution"]["effort_decision"]["signals"])
         self.assertEqual(latest["edit"]["stage"], "passed")
         self.assertEqual(latest["repair"]["reason"], "passed")
         self.assertEqual(latest["repair"]["attempts"], ["first", key])
@@ -162,6 +179,7 @@ class Repairs(unittest.TestCase):
     def test_reject_ambiguous_permissions_before_assignment(self):
         for options in (["--repair-file", str(self.hint)],
                         ["--max-repairs", "2", "--allow-file", TEST.upper()],
+                        ["--test-jobs", "2", "--check", "go", "--effort", "auto"],
                         ["--max-repairs", "1", "--check", "go"]):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.submit(*options)

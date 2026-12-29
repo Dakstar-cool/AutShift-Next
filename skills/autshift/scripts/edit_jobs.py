@@ -47,7 +47,7 @@ def enable(store):
 def submit(store, args, prompt, revision):
     enable(store)
     paths = worktrees.validate_paths(args.allow_file)
-    tests = test_runner.validate_tests(args.test)
+    tests = test_runner.validate_tests(args.test, test_jobs=getattr(args, "test_jobs", 1))
     if len(paths) > 64:
         raise ValueError("specify at most 64 exact files")
     claimed = queue.submit(store, args.task, args.plan, args.attempt, revision, prompt,
@@ -144,13 +144,15 @@ def check(args, work, result):
             return {"stage": "waiting"}
     return _test(args.cwd, target, edit["revision"], snap, json.loads(edit["tests"]),
                  args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None),
-                 diagnose=work.get("diagnose", False))
+                 diagnose=work.get("diagnose", False), test_jobs=work.get("test_jobs", 1))
 
 
-def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root=None, *, diagnose=False):
+def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root=None, *,
+          diagnose=False, test_jobs=1):
     outcome = {"stage": "failed", "snapshot": snap["commit"], "files": snap["files"]}
     try:
         checks = test_runner.run(target, tests, cpu, memory, timeout, cgroup_root=cgroup_root,
+                                 **test_runner.job_options(test_jobs),
                                  **({"identify_failure": True} if diagnose else {}))
         outcome["checks"] = checks
         if (checks["passed"] or diagnose and checks["reason"] == "test_failed") and (
@@ -175,7 +177,7 @@ def run_saved(args, work):
         worktrees.verify_saved(args.cwd, target, revision, snap["commit"])
         outcome = _test(args.cwd, target, revision, snap, json.loads(edit["tests"]),
                         args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None),
-                        diagnose=work.get("diagnose", False))
+                        diagnose=work.get("diagnose", False), test_jobs=work.get("test_jobs", 1))
     except (ValueError, OSError):
         outcome = {"stage": "failed", "error": "checkout_changed",
                    "snapshot": snap["commit"], "files": snap["files"]}
@@ -206,10 +208,13 @@ def retry(args):
         raise ledger.Conflict("this snapshot requires a verified Linux cgroup")
     if history:
         limits = operations.retry_budget(args, repo, item, limits)
+    test_jobs = (item.get("execution") or {}).get("test_jobs", 1)
+    if test_jobs > 1:
+        test_runner.validate_jobs(edit["tests"], test_jobs, limits["cpu_percent"], limits["memory_mib"])
     process_host.preflight(root, limits["cpu_percent"], limits["memory_mib"])
     snap = {"commit": edit["snapshot"], "files": edit["files"]}
     outcome = _test(repo, target, edit["revision"], snap, edit["tests"],
-                    limits["cpu_percent"], limits["memory_mib"], args.timeout, root)
+                    limits["cpu_percent"], limits["memory_mib"], args.timeout, root, test_jobs=test_jobs)
     with ledger.session(args.db) as store:
         queue.finish(store, args.attempt, item["thread"], item["turn"], "completed", item["answer"])
         store.db.execute("UPDATE dispatcher SET pid=NULL,shutdown=1,error=NULL")

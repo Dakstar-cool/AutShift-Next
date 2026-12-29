@@ -28,9 +28,43 @@ The same ledger, resource limits, worker restrictions and verification rules app
 
 ## Choose reasoning effort for one attempt
 
-On `submit`, `submit-edit` or `edit_cycle.py`, add `--effort medium` to request a specific reasoning level. Allowed values are `low`, `medium` and `high`. You can also specify `--model` with an exact visible model ID. Before opening or resuming a chat the dispatcher checks the selected model against the account's catalog. If the catalog does not confirm the requested level, the attempt stops.
+Use `--effort` on `submit`, `submit-edit` or `edit_cycle.py`. Choose the model independently with `--model` and an exact visible ID, or use the catalog default. AutShift checks the account's model catalog before opening or resuming the chat.
 
-Without `--effort`, AutShift omits the field from `turn/start`. A resumed chat may retain its previous level. Automatic repairs do not copy the original attempt's effort by default.
+| Option | Behavior |
+|---|---|
+| Omitted | Leave the choice to the server. A resumed chat may retain its previous setting. |
+| `--effort low`, `medium` or `high` | Require that exact level. The attempt stops if the catalog does not confirm support. |
+| `--effort auto` | Estimate complexity locally, then request the closest supported level among the three. A tie favors the higher level. If none are available, omit the override from `turn/start`. |
+
+The [local rules](../scripts/effort_policy.py) use the highest applicable tier. A small, bounded change starts at `low`. Multiple files, a parser change, a continuation or a first repair can raise it to `medium`. Security, concurrency, migration or a second repair can raise it to `high`. Other inputs include dependencies, check count and type, brief length and selected context size. Keyword matching uses the English or Russian brief and excludes attached source excerpts. A review without selected files has uncertain scope and starts at `medium`.
+
+Automatic [repairs](recovery.md) inherit `auto` and reassess the new brief. A manual level applies only to its own attempt. Enabling `auto` grants no repair permission. `--execution auto` controls dispatch separately.
+
+## Run independent unittest files
+
+On `dispatcher.py check`, `submit-edit`, `integrate` or `edit_cycle.py`, set `--test-jobs` from 1 to 4. The default is 1. Values above 1 require every check to be a Python unittest file. Use them only when the files can run in any order in the same checkout without competing for ports, databases or output files. Mixed profiles require 1.
+
+~~~powershell
+& $python -I -B $worker check --cwd . --check tests/test_planning.py --check tests/test_scheduling.py --test-jobs 2 --cpu-percent 40 --memory-mib 1536 --timeout 120
+~~~
+
+Each file runs in a separate Python process. All files share one batch deadline. AutShift divides the batch CPU and memory budgets equally among the files launched together, rounding down to whole percentages and MiB. Each share must be at least 1% CPU and 1 MiB. In the example each process gets 20% CPU and 768 MiB on hosts enforcing [hard limits](limits.md). `--portable` provides no hard quotas.
+
+AutShift evaluates results in input order and stops before the next group after a failure. An inconclusive result in the same group blocks automatic repair.
+
+`--check-jobs` limits concurrent **batches** under [adaptive dispatch](adaptive.md). `--test-jobs` limits files **within a batch**. Automatic repairs and `retry-checks` keep the submitted value. `edit_cycle.py` also uses it for integration. A separate `integrate` defaults to 1 even when the submitted edits used more.
+
+### Compare local check times
+
+Run [local_checks.py](../../../benchmarks/local_checks.py) from the candidate AutShift source root. This example assumes a second trusted checkout at `../AutShift-baseline` on commit `fa5fba7`. Both runners test the same files in the candidate checkout. Keep both trees stable. These tests run with your permissions and require no Codex account.
+
+~~~powershell
+$baselineScripts = (Resolve-Path ../AutShift-baseline/skills/autshift/scripts).Path
+$candidateScripts = (Resolve-Path ./skills/autshift/scripts).Path
+& $python -I -B benchmarks/local_checks.py --baseline $baselineScripts --candidate $candidateScripts --cwd . --check tests/test_planning.py --check tests/test_scheduling.py --check tests/test_beads_adapter.py --check tests/test_server_start.py --pairs 5 --test-jobs 2 --cpu-percent 40 --memory-mib 1536 --timeout 120
+~~~
+
+On Linux add `--cgroup-root PATH` for hard quotas. For native macOS or Linux without hard quotas, add `--portable`. Five pairs alternate the order of the serial baseline and the candidate. A fresh Python process times `test_runner.run` for each sample, including the per-file processes. The comparison stops on failure, changed scripts or test files, or different per-file test or skip counts. Inspect `files` in input order and `runs` for raw seconds. A positive `reduction_percent` means lower elapsed time, calculated as `100 × (1 − candidate / baseline)` from `median_seconds`.
 
 ## Run one approved edit in one command
 
@@ -40,7 +74,7 @@ Set `$newDb` to an unused filename in an existing private directory outside the 
 
 ~~~powershell
 $cycle = Join-Path (Split-Path -Parent $worker) 'edit_cycle.py'
-& $python -I -B $cycle --db $newDb --plan-file $planFile --task parsing --attempt e1 --cwd $repo --codex $codex --allow-edits --branch parser-check --prompt-file $editBrief --allow-file src/parser.py --check tests/test_parser.py --check tests/test_tokens.py --usage
+& $python -I -B $cycle --db $newDb --plan-file $planFile --task parsing --attempt e1 --cwd $repo --codex $codex --allow-edits --branch parser-check --prompt-file $editBrief --allow-file src/parser.py --check tests/test_parser.py --check tests/test_tokens.py --effort auto --test-jobs 2 --usage
 ~~~
 
 One Python coordinator replaces five CLI launches (`init`, `submit-edit`, `serve`, `result` and `integrate`). The App Server runs separately. Each unittest file still runs in its own process, first in the worker checkout and again in a fresh integration worktree. The command never retries, starts a repair chat, switches your checkout or pushes. A control request during the turn, a shutdown before integration or a timeout prevents automatic promotion.
@@ -138,7 +172,9 @@ Read the `execution` object returned by `result --attempt ID`. Submission can re
 |---|---|
 | `route`, `reason` | The selected path and why, such as `direct` with `single_task` or `orchestrated` with `batch`. |
 | `reused`, `process_id`, `launches` | Whether an existing server handled this attempt, its opaque identifier and the number of process launches. Reuse counts as zero launches. A restart to disable MCP servers counts as an additional launch. The identifier is separate from the OS `pid`. |
-| `effort` | Requested reasoning level when supplied. If absent, do not infer the effective level from the receipt. |
+| `effort` | The submitted option. A schema 3 edit queue keeps `execution.effort` as `"auto"` even after selecting a level. |
+| `effort_decision` | For automatic selection, `preferred` is the recommendation, `signals` lists the reasons and `selected` is the requested level. `resolution` is `matched`, `nearest_supported` or `server_default`. The last leaves `selected` as `null` and the effective level unknown. |
+| `test_jobs` | Configured file concurrency when greater than 1. |
 | `sent_bytes`, `full_bytes`, `compact` | UTF-8 size of the prepared task message including any edit instructions, its size with full files and standard instructions, and whether the shorter edit instructions were selected. |
 | `context` | Counts of files and merged ranges, the original brief, source and selected byte counts, and the size of the labeled appendix. Without a selection this field can be `null`. |
 

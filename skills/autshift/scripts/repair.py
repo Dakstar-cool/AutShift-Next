@@ -7,6 +7,7 @@ import uuid
 
 import build_profiles
 import ledger
+import routing
 
 
 def setup(store):
@@ -133,6 +134,10 @@ def after_checks(store, attempt, outcome):
     store.handoff(attempt, "codex", child, edit["revision"])
     store.db.execute("""INSERT INTO dispatch_jobs(attempt,prompt,candidate,model,state)
                         VALUES(?,?,?,?,'queued')""", (child, prompt, edit["revision"], job["model"]))
+    policy = routing.describe(store, attempt) or {}
+    # Reassess the new repair brief. Manual levels belong to the original attempt.
+    effort = "auto" if policy.get("effort") == "auto" else None
+    routing.configure(store, child, False, None, effort, policy.get("test_jobs", 1))
     store.db.execute("""INSERT INTO edits(attempt,revision,worktree,paths,tests,stage)
                         VALUES(?,?,?,?,?,'queued')""",
                      (child, edit["revision"], str(target), edit["paths"], edit["tests"]))

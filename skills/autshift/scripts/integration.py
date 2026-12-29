@@ -57,6 +57,8 @@ def _reserve(args, repo, revision):
         # A legacy path and its explicit unittest alias denote the same check.
         unique = dict.fromkeys(name.removeprefix("unittest:") for name in tests + args.test)
         tests = test_runner.validate_tests(list(unique))
+        if getattr(args, "test_jobs", 1) > 1:
+            test_runner.validate_jobs(tests, args.test_jobs, args.cpu_percent, args.memory_mib)
         store.db.execute(
             """INSERT INTO integrations(branch,revision,attempts,tests,worktree,stage)
                VALUES(?,?,?,?,?,'building')""",
@@ -107,7 +109,8 @@ def integrate_locked(args, repo):
             store.db.execute("UPDATE integrations SET stage='checking',candidate=? WHERE branch=?",
                              (candidate, branch))
         checks = test_runner.run(target, tests, args.cpu_percent, args.memory_mib, args.timeout,
-                                 cgroup_root=getattr(args, "cgroup_root", None))
+                                 cgroup_root=getattr(args, "cgroup_root", None),
+                                 **test_runner.job_options(getattr(args, "test_jobs", 1)))
         with ledger.session(args.db) as store:
             store.db.execute("UPDATE integrations SET checks=? WHERE branch=?",
                              (ledger.encode(checks), branch))

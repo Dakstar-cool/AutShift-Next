@@ -106,6 +106,14 @@ class CycleTests(unittest.TestCase):
             self.assertFalse(self.db.exists())
         self.client.start.assert_not_called()
 
+    def test_parallel_preflight_rejects_mixed_checks_and_undersized_budget_before_model(self):
+        self.fake_checkout()
+        for extra in (["--check", "go"], ["--check", "tests/test_type.py", "--cpu-percent", "1"]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                cycle.run(cycle.cli([*self.argv, "--effort", "auto", "--test-jobs", "2", *extra]))
+            self.assertFalse(self.db.exists())
+        self.assertEqual(self.client.mock_calls, [])
+
     def test_invalid_budget_leaves_no_queued_attempt_or_prompt(self):
         self.fake_checkout()
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
@@ -211,11 +219,15 @@ class CycleTests(unittest.TestCase):
         (tests / "test_value.py").write_bytes(
             b"import value, unittest\nclass Test(unittest.TestCase):\n"
             b"    def test_result(self): self.assertEqual(value.N, 2)\n")
+        (tests / "test_type.py").write_bytes(
+            b"import value, unittest\nclass Test(unittest.TestCase):\n"
+            b"    def test_type(self): self.assertIs(type(value.N), int)\n")
         git("add", ".")
         git("commit", "-qm", "base")
         base = git("rev-parse", "HEAD")
 
-        def start(thread, text):
+        def start(thread, text, *, effort):
+            self.assertEqual(effort, "low")
             cwd = Path(self.client.open.call_args.args[0])
             self.assertIn("Set N to 2.", text)
             self.assertIn("N = 0", text)
@@ -223,20 +235,31 @@ class CycleTests(unittest.TestCase):
             return "turn"
 
         self.client.start.side_effect = start
+        self.client.catalog_effort.return_value = ("test", "low")
         seen = []
         test = cycle.test_runner.run
 
-        def observe(cwd, *args, **kwargs):
+        def observe(cwd, tests, *args, **kwargs):
             self.assertTrue(self.closed)
             with self.assertRaises(ledger.Conflict), queue.exclusive(self.db):
                 self.fail()
+            self.assertEqual(tests, ["tests/test_value.py", "tests/test_type.py"])
+            self.assertEqual(kwargs.get("test_jobs"), 2)
             seen.append(cwd)
-            return test(cwd, *args, **kwargs)
+            return test(cwd, tests, *args, **kwargs)
 
         with patch.object(cycle.test_runner, "run", side_effect=observe):
-            reply = cycle.run(cycle.cli(self.argv))
+            reply = cycle.run(cycle.cli([*self.argv, "--check", "tests/test_type.py",
+                                         "--test-jobs", "2", "--effort", "auto"]))
+        self.client.catalog_effort.assert_called_once_with(None, preferred="low")
+        execution = reply["result"]["execution"]
+        self.assertEqual((execution["effort"], execution["test_jobs"]), ("auto", 2))
+        self.assertEqual(execution["effort_decision"]["selected"], "low")
         self.assertEqual(reply["result"]["edit"]["stage"], "passed")
         self.assertEqual(reply["integration"]["stage"], "integrated")
+        for stage in (reply["result"]["edit"], reply["integration"]):
+            self.assertEqual(stage["checks"]["count"], 2)
+        self.assertEqual(len(seen), 2)
         self.assertEqual(len(set(seen)), 2)
         self.assertEqual(git("rev-parse", "HEAD"), base)
         self.assertEqual(git("status", "--porcelain"), "")

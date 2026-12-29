@@ -103,6 +103,8 @@ Use [check profiles](skills/autshift/references/portable.md) for Python (unittes
 uv run --python 3.12 python -I -B skills/autshift/scripts/dispatcher.py check --cwd . --check unittest:tests/test_verify.py
 ~~~
 
+For independent Python unittest files, repeat `--check` and add `--test-jobs 2` to run up to two files at once. Each file has its own process. The batch shares one deadline and splits its CPU and memory budget. The default is 1, the maximum is 4. See [parallel checks and the local benchmark](skills/autshift/references/execution.md#run-independent-unittest-files).
+
 Choose the [process limits](skills/autshift/references/limits.md) for each `check`, `start`, `serve`, `integrate` or `retry-checks` command.
 
 | Execution host | How to run | CPU and memory |
@@ -138,7 +140,9 @@ Use the [read-only workflow](skills/autshift/references/dispatcher.md) to submit
 
 The [execution guide](skills/autshift/references/execution.md) shows how to attach selected files, lines or Python definitions to a brief. With `--execution auto --drain --jobs 1`, the dispatcher can run a single independent task synchronously. For consecutive read-only reviews, `--reuse-process` can keep one server while opening a new chat for each task. These options are off by default. Inspect `execution` in the attempt's `result`.
 
-Set `--effort low`, `medium` or `high` for one attempt with `submit`, `submit-edit` or `edit_cycle.py`. AutShift checks support before opening the chat. Use `result` → `execution.timing_ms` to separate startup from the model turn. The [startup comparison](skills/autshift/references/execution.md#compare-app-server-startup) uses your signed-in Codex without opening a chat. MCP server names can appear in process arguments when AutShift disables them.
+Add [`--effort auto`](skills/autshift/references/execution.md#choose-reasoning-effort-for-one-attempt) to `submit`, `submit-edit` or `edit_cycle.py` to choose reasoning effort from task complexity and model support. Inspect `execution.effort_decision` in `result` for the reasons and selected level. Explicit `low`, `medium` or `high` must be supported. Omit the option to leave the choice to the server.
+
+Use `result` → `execution.timing_ms` to separate startup from the model turn. The [startup comparison](skills/autshift/references/execution.md#compare-app-server-startup) uses your signed-in Codex without opening a chat. MCP server names can appear in process arguments when AutShift disables them.
 
 The default total budget is 25% CPU and 2048 MiB of memory. Worker turns require the normal ChatGPT sign-in in Codex on the execution host. For Lima, keep the login, checkout, tools and ledger in the same Linux guest. A single-slot FIFO review queue uses schema 2 or later. Timed reports are configured separately.
 

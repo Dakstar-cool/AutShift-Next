@@ -44,6 +44,8 @@ def limits(cmd):
 
 
 def checks(cmd, *, required=True):
+    cmd.add_argument("--test-jobs", type=int, choices=range(1, 5), default=1,
+                     help="run this many independent unittest files concurrently within the batch budget")
     cmd.add_argument("--check", "--test", dest="test", metavar="SPEC", action="append",
                      required=required, default=[],
                      help="repeat for trusted checks such as tests/test_case.py, pytest:tests/foo.py, "
@@ -54,7 +56,7 @@ def task_options(cmd):
     cmd.add_argument("--task", required=True)
     cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
     cmd.add_argument("--effort", choices=routing.EFFORTS,
-                     help="request a supported reasoning effort for this attempt")
+                     help="auto assesses task complexity, or request a supported level explicitly")
     cmd.add_argument("--context-file", action="append", metavar="PATH", help="attach approved UTF-8 source")
     cmd.add_argument("--context-lines", action="append", metavar="PATH:START-END",
                      help="select exact lines, 1-based inclusive, repeatable")
@@ -337,8 +339,15 @@ def execute(args, work):
                 workers.acquire(launch_args, reusable=reusable) as lease:
             proc, client = lease.proc, lease.client
             stage = "model"
-            effort = {"effort": work["effort"]} if work.get("effort") is not None else {}
-            model = client.catalog_model(work["model"], **effort)
+            level = work.get("effort")
+            if level == "auto":
+                import effort_policy
+                model, selection = effort_policy.resolve(client, work["model"], work["recommendation"])
+                work["effort_decision"] = selection
+                level = selection["selected"]
+            else:
+                model = client.catalog_model(work["model"], **({"effort": level} if level else {}))
+            effort = {"effort": level} if level else {}
             opening = time.perf_counter_ns()
             stage = "thread"
             thread = client.open(str(launch_args.cwd), work["thread"], model=model,
@@ -590,7 +599,8 @@ def run(args):
             raise ValueError("provide a trusted working directory")
         args.cwd = args.cwd.resolve(strict=True)
         return execution_result(args, test_runner.run(args.cwd, args.test, args.cpu_percent,
-                                                args.memory_mib, args.timeout, **quota_options(args)))
+                                                args.memory_mib, args.timeout, **quota_options(args),
+                                                **test_runner.job_options(getattr(args, "test_jobs", 1))))
     args.db = args.db.resolve(strict=True)
     if hasattr(args, "cwd"):
         args.cwd = args.cwd.resolve(strict=True)
@@ -654,7 +664,7 @@ def run(args):
                 result = queue.submit(store, args.task, args.plan, args.attempt, args.candidate,
                                       prompt, args.resume_from, args.model)
             routing.configure(store, args.attempt, getattr(args, "compact", False), context,
-                              getattr(args, "effort", None))
+                              getattr(args, "effort", None), getattr(args, "test_jobs", 1))
             if context:
                 result["context"] = context
             return result

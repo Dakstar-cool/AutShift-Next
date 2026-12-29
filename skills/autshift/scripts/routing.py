@@ -7,35 +7,43 @@ import ledger
 
 
 MODES = ("orchestrated", "auto", "direct")
-EFFORTS = ("low", "medium", "high")
+EFFORTS = ("auto", "low", "medium", "high")
 
 
 def setup(store):
     store.db.execute("""CREATE TABLE IF NOT EXISTS dispatch_execution (
         attempt TEXT PRIMARY KEY NOT NULL REFERENCES dispatch_jobs(attempt),
         compact INTEGER NOT NULL DEFAULT 0 CHECK(compact IN (0,1)),
-        context TEXT, receipt TEXT, effort TEXT
+        context TEXT, receipt TEXT, effort TEXT,
+        test_jobs INTEGER NOT NULL DEFAULT 1 CHECK(test_jobs BETWEEN 1 AND 4)
     )""")
-    if not any(row[1] == "effort" for row in store.db.execute("PRAGMA table_info(dispatch_execution)")):
+    columns = {row[1] for row in store.db.execute("PRAGMA table_info(dispatch_execution)")}
+    if "effort" not in columns:
         store.db.execute("ALTER TABLE dispatch_execution ADD COLUMN effort TEXT")
+    if "test_jobs" not in columns:
+        store.db.execute("""ALTER TABLE dispatch_execution ADD COLUMN
+                            test_jobs INTEGER NOT NULL DEFAULT 1 CHECK(test_jobs BETWEEN 1 AND 4)""")
 
 
-def configure(store, attempt, compact, context, effort=None):
+def configure(store, attempt, compact, context, effort=None, test_jobs=1):
     if effort is not None and effort not in EFFORTS:
         raise ValueError("invalid reasoning effort")
-    if compact or context or effort:
-        store.db.execute("""INSERT INTO dispatch_execution(attempt,compact,context,effort)
-                            VALUES(?,?,?,?)""", (attempt, int(compact),
-                                                 ledger.encode(context) if context else None, effort))
+    if type(test_jobs) is not int or not 1 <= test_jobs <= 4:
+        raise ValueError("use 1..4 independent test processes")
+    if compact or context or effort or test_jobs != 1:
+        store.db.execute("""INSERT INTO dispatch_execution(attempt,compact,context,effort,test_jobs)
+                            VALUES(?,?,?,?,?)""", (attempt, int(compact),
+                                                   ledger.encode(context) if context else None, effort, test_jobs))
 
 
 def options(store, attempt):
-    row = store.db.execute("SELECT compact,context,effort FROM dispatch_execution WHERE attempt=?",
+    row = store.db.execute("SELECT compact,context,effort,test_jobs FROM dispatch_execution WHERE attempt=?",
                            (attempt,)).fetchone()
     if not row:
         return {}
-    return {"compact": bool(row["compact"]), "effort": row["effort"],
-            "saved_bytes": json.loads(row["context"])["saved_bytes"] if row["context"] else 0}
+    context = json.loads(row["context"]) if row["context"] else None
+    return {"compact": bool(row["compact"]), "effort": row["effort"], "context": context,
+            "test_jobs": row["test_jobs"], "saved_bytes": context["saved_bytes"] if context else 0}
 
 
 def describe(store, attempt):
@@ -48,6 +56,8 @@ def describe(store, attempt):
     receipt = json.loads(row["receipt"]) if row["receipt"] else {}
     if "effort" in row.keys() and row["effort"] is not None:
         receipt["effort"] = row["effort"]
+    if "test_jobs" in row.keys() and row["test_jobs"] != 1:
+        receipt["test_jobs"] = row["test_jobs"]
     return dict(compact=bool(row["compact"]), context=json.loads(row["context"]) if row["context"] else None,
                 **receipt)
 
@@ -66,6 +76,8 @@ def record(store, attempt, decision, lease, prompt, work):
                    pid=pid if type(pid) is int else None,
                    launches=0 if lease.reused else launches if type(launches) is int else 1,
                    sent_bytes=sent, full_bytes=sent + saved)
+    if work.get("effort_decision"):
+        receipt["effort_decision"] = work["effort_decision"]
     store.db.execute("""INSERT INTO dispatch_execution(attempt,receipt) VALUES(?,?)
                         ON CONFLICT(attempt) DO UPDATE SET receipt=excluded.receipt""",
                      (attempt, ledger.encode(receipt)))

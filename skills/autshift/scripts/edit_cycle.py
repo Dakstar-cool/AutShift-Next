@@ -72,6 +72,7 @@ def _prepare(args):
     if len(worktrees.validate_paths(args.allow_file)) > 64:
         raise ValueError("specify at most 64 exact files")
     tests = test_runner.validate_tests(args.test)
+    test_runner.validate_jobs(tests, args.test_jobs, args.cpu_percent, args.memory_mib)
     inputs = {path.casefold() for spec in tests for path in build_profiles.parse(spec).inputs}
     if any(path.casefold() in inputs for path in args.allow_file):
         raise ValueError("use separate edit and integration steps to change an approved check input")
@@ -96,7 +97,7 @@ def run(args):
             store.apply(plan)
             queue.setup(store, args.cwd)
             edit_jobs.submit(store, args, prompt, revision)
-            routing.configure(store, args.attempt, args.compact, context, args.effort)
+            routing.configure(store, args.attempt, args.compact, context, args.effort, args.test_jobs)
             queue.reserve(store, args.token)
         queued = time.perf_counter_ns()
         service = dispatcher.execution_result(args, dispatcher.serve_locked(args))

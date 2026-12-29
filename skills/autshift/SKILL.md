@@ -93,7 +93,7 @@ Use the lowest sufficient level given uncertainty, interactions between componen
 
 Use only levels supported by both the model and the tool. If the desired level is unavailable, choose the closest suitable combination within the stated limits. If the available models cannot handle the whole task, isolate a verifiable part and explain the limitation. Respect explicit restrictions on model substitution.
 
-For the [dispatcher and single edit cycle](references/execution.md#choose-reasoning-effort-for-one-attempt), use `--effort` only with `low`, `medium` or `high` on `submit`, `submit-edit` or `edit_cycle.py`. An unsupported request stops before the chat opens. Omitting the flag leaves the choice to the server, which may retain a resumed chat's setting. Automatic repairs do not copy this option by default.
+For the [dispatcher and single edit cycle](references/execution.md#choose-reasoning-effort-for-one-attempt), omit `--effort` to leave the choice to the server. On `submit`, `submit-edit` or `edit_cycle.py`, use `--effort auto` for a local complexity estimate matched to the model catalog. Check `execution.effort_decision` in `result` before reporting the selection. An explicit `low`, `medium` or `high` must be supported or the attempt stops before the chat opens. Automatic repairs inherit only `auto` and reassess each task.
 
 ## Start workers
 
@@ -104,6 +104,8 @@ Follow the [execution and context guide](references/execution.md) for optional r
 Use [a single edit cycle](references/execution.md#run-one-approved-edit-in-one-command) only for one independent task when the user has authorized the exact edits, checks and creation of a new local `autshift/NAME` branch. Give `edit_cycle.py` a fresh private ledger outside the checkout. It runs one turn without automatic repairs or retries. If control intervenes or a timeout occurs, do not force integration. Inspect the same ledger with `dispatcher.py` before any further action. A local branch still needs independent acceptance.
 
 Use [adaptive dispatch](references/adaptive.md) when work needs different budgets or checks need a separate concurrency limit. It requires `psutil`. Default FIFO dispatch uses fixed slots. Inspect `status` and `result` before recovery. A saved edit in `waiting` can continue without another chat. Respect explicit pauses until released with `resume`.
+
+Keep `--test-jobs 1` unless all checks are [independent unittest files](references/execution.md#run-independent-unittest-files). On `check`, `submit-edit`, `integrate` or `edit_cycle.py`, use 2–4 only when concurrent processes can share the checkout, deadline and divided CPU and memory budgets. `--check-jobs` limits concurrent batches in adaptive dispatch. Repairs and `retry-checks` keep the submitted file limit. Choose it separately for manual integration.
 
 Leave `--max-repairs` at zero unless the user authorizes extra edit chats and checks. For [bounded repairs and forecasts](references/recovery.md), keep approved checks outside the editable list, budget for each additional attempt and use only trusted repair instructions. Never relay raw test logs into a prompt. Inspect the attempt named by `repair.latest` before doing more work or integrating. Treat `forecast` as a local estimate for one operation. Check sample size and measured error before using it in a report.
 
