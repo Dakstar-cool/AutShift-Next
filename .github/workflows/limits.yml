@@ -16,6 +16,11 @@ on:
         description: Run native Codex with local inference
         type: boolean
         default: true
+      chat_scope:
+        description: Run all native chats or reuse the Mac hosting the guest probe
+        type: choice
+        options: [matrix, guest-host]
+        default: matrix
 
 permissions:
   contents: read
@@ -37,7 +42,7 @@ jobs:
       - name: Enforce quotas through the dispatcher
         run: bash tests/ci/delegated.sh skills/autshift/scripts/dispatcher.py check --cwd . --test tests/test_verify.py --test tests/test_planning.py
   codex:
-    if: inputs.chats
+    if: inputs.chats && inputs.chat_scope == 'matrix'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     strategy:
@@ -61,7 +66,7 @@ jobs:
       - name: Verify the native App Server turn against AutShift code
         run: bash tests/ci/local_chat.sh ${{ matrix.arch }}
   guest:
-    if: inputs.guest
+    if: inputs.guest || (inputs.chats && inputs.chat_scope == 'guest-host')
     runs-on: ${{ inputs.guest_host }}
     timeout-minutes: 14
     steps:
@@ -71,7 +76,14 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
         with:
           enable-cache: false
+      - name: Run a native chat on the selected Mac
+        if: inputs.chats && inputs.chat_scope == 'guest-host'
+        run: |
+          uv python install 3.12
+          bash tests/ci/local_chat.sh "$RUNNER_ARCH"
       - name: Install pinned Intel QEMU bottle
-        if: runner.arch == 'X64'
+        if: ${{ !cancelled() && inputs.guest && runner.arch == 'X64' }}
         run: bash tests/ci/intel_qemu.sh
-      - run: bash tests/ci/lima_probe.sh
+      - name: Check both quota paths inside the guest
+        if: ${{ !cancelled() && inputs.guest }}
+        run: bash tests/ci/lima_probe.sh

@@ -73,21 +73,11 @@ guest() {
 }
 [[ $(guest /usr/bin/uname -m) == "$arch" ]]
 
-# All privileged setup below runs inside this disposable guest. The process
-# running the actual probe is the unprivileged Lima account. The SSH session
-# and service share its user slice, whose cgroup.procs must permit migration.
+# Install only the public probe files, before granting any cgroup permissions.
 guest /bin/bash -seu >&2 <<'GUEST'
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -r) == 6.* ]]
 [[ $(id -u) == 1001 && $(cat /proc/self/cgroup) == 0::/user.slice/user-1001.slice/* ]]
-slice=/sys/fs/cgroup/user.slice/user-1001.slice
-sudo -n systemd-run --service-type=exec --unit=autshift-probe.service --uid=1001 \
-    --slice=user-1001.slice --property=Delegate=yes --property=DelegateSubgroup=anchor \
-    /usr/bin/sleep 600
-root="$slice/autshift-probe.service"
-[[ -d $root/anchor && -z $(cat "$root/cgroup.procs") ]]
-printf '+cpu +memory\n' >"$root/cgroup.subtree_control"
-sudo -n chown 1001 "$slice/cgroup.procs"
 sudo -n install -d -m 700 -o 1001 /opt/autshift
 GUEST
 
@@ -95,16 +85,8 @@ GUEST
 COPYFILE_DISABLE=1 tar -cf - tests/probe_limits.py tests/test_planning.py \
     skills/autshift/scripts/*.py | guest /bin/tar -xf - -C /opt/autshift
 printf 'Host %s %s, Linux guest %s\n' "$(uname -s)" "$(uname -m)" "$arch"
-uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
-    --limactl "$limactl" --instance "$instance" --guest-probe /opt/autshift/tests/probe_limits.py \
-    -- --cgroup-root /sys/fs/cgroup/user.slice/user-1001.slice/autshift-probe.service |
-    tee "$stage/result.json"
-jq -e '.passed == true and .unprivileged == true and .hard_limits == true
-       and .limit_mode == "linux_cgroup_v2"
-       and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/result.json"
 
-# Run a separate real dispatcher check in a transient user service. Keep the
-# previously delegated domain out of this command to verify the second path.
+# Exercise plain user delegation before making any change to the user slice.
 guest /bin/bash -seu >&2 <<'GUEST'
 systemctl --user is-active default.target
 test -S "$XDG_RUNTIME_DIR/bus"
@@ -118,3 +100,24 @@ uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest
 jq -e '.passed == true and .hard_limits == true and .count > 0 and .skipped == 0
        and .limit_mode == "linux_cgroup_v2"
        and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/check.json"
+
+# All privileged setup below runs inside this disposable guest. The process
+# running the actual probe is the unprivileged Lima account. The SSH session
+# and service share its user slice, whose cgroup.procs must permit migration.
+guest /bin/bash -seu >&2 <<'GUEST'
+slice=/sys/fs/cgroup/user.slice/user-1001.slice
+sudo -n systemd-run --service-type=exec --unit=autshift-probe.service --uid=1001 \
+    --slice=user-1001.slice --property=Delegate=yes --property=DelegateSubgroup=anchor \
+    /usr/bin/sleep 600
+root="$slice/autshift-probe.service"
+[[ -d $root/anchor && -z $(cat "$root/cgroup.procs") ]]
+printf '+cpu +memory\n' >"$root/cgroup.subtree_control"
+sudo -n chown 1001 "$slice/cgroup.procs"
+GUEST
+uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
+    --limactl "$limactl" --instance "$instance" --guest-probe /opt/autshift/tests/probe_limits.py \
+    -- --cgroup-root /sys/fs/cgroup/user.slice/user-1001.slice/autshift-probe.service |
+    tee "$stage/result.json"
+jq -e '.passed == true and .unprivileged == true and .hard_limits == true
+       and .limit_mode == "linux_cgroup_v2"
+       and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/result.json"

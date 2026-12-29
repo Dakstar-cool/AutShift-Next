@@ -103,13 +103,13 @@ def _absolute(value, name=None):
 def _validate(args, probe, systemd_user):
     if probe:
         if systemd_user and not args:
-            return True
+            return "probe"
         if systemd_user:
             raise ValueError("the systemd user probe takes no arguments after --")
         if len(args) != 2 or args[0] != "--cgroup-root":
             raise ValueError("probe requires only --cgroup-root PATH")
         _absolute(args[1])
-        return True
+        return "probe"
     if len(args) >= 3 and args[0] == "--db" and args[2] != "check":
         _absolute(args[1])
         args = args[2:]
@@ -141,7 +141,7 @@ def _validate(args, probe, systemd_user):
         raise ValueError("execution requires --cgroup-root PATH")
     if not required <= seen or (action in ("check", "submit-edit") and not seen & _TESTS):
         raise ValueError("missing required dispatcher option")
-    return systemd_user or "--cgroup-root" in required
+    return action
 
 
 def _command(argv):
@@ -175,7 +175,7 @@ def _command(argv):
     script = (_absolute(host.guest_probe, "probe_limits.py") if probe
               else _absolute(host.guest_dispatcher, "dispatcher.py"))
     args = argv[split + 1:]
-    enforce = _validate(args, probe, host.systemd_user)
+    action = _validate(args, probe, host.systemd_user)
     # Lima shell quotes each argument itself. Never join or pre-quote them.
     prefix = [lima, "shell", "--tty=false", "--workdir", "/", host.instance, "--"]
     command = [*_PYTHON, script, *args]
@@ -188,7 +188,7 @@ def _command(argv):
             "--unit=" + unit, "--description=AutShift guest worker", "--",
             *_PYTHON, "-c", _SYSTEMD_BOOTSTRAP, unit, script, *args,
         ]
-    return prefix, command, enforce, probe
+    return prefix, command, action
 
 
 def _unique(pairs):
@@ -198,9 +198,59 @@ def _unique(pairs):
     return obj
 
 
+def _checks_passed(checks):
+    """Validate the test_runner summary, including zero-test and timeout failures."""
+    if (not isinstance(checks, dict) or type(checks.get("passed")) is not bool
+            or not isinstance(checks.get("reason"), str) or not checks["reason"]
+            or checks["passed"] != (checks["reason"] == "passed")
+            or any(type(checks.get(k)) is not int or checks[k] < 0 for k in ("count", "skipped"))
+            or (checks["passed"] and checks["count"] == 0)):
+        raise ValueError
+    return checks["passed"]
+
+
+def _confirm(action, obj, code):
+    if action != "probe" and "--cgroup-root" not in _ACTIONS[action][0]:
+        return  # A receipt read may legitimately describe a failed integration.
+    if obj.get("limit_mode") != "linux_cgroup_v2" or type(obj.get("hard_limits")) is not bool:
+        raise ValueError
+    if action in ("probe", "check", "retry-checks", "integrate") and code not in (0, 1):
+        raise ValueError  # Input errors, conflicts and transport errors have no result document.
+    if action == "probe":
+        # A failed load probe may report a failure before initial quota setup.
+        if obj.get("passed") is not (code == 0) or (not code and not obj["hard_limits"]):
+            raise ValueError
+        return
+    if not obj["hard_limits"]:
+        raise ValueError
+    if action == "start":
+        if code or obj.get("state") != "started" or type(obj.get("pid")) is not int or obj["pid"] <= 1:
+            raise ValueError
+    elif action == "serve":
+        if code or obj.get("state") != "stopped":
+            raise ValueError
+    elif action == "check":
+        if _checks_passed(obj) != (code == 0):
+            raise ValueError
+    elif action in ("integrate", "retry-checks"):
+        success = "integrated" if action == "integrate" else "passed"
+        if obj.get("stage") != ("failed" if code else success):
+            raise ValueError
+        checks = obj.get("checks")
+        if code == 0:
+            if obj.get("error") is not None or not _checks_passed(checks):
+                raise ValueError
+        else:
+            # A merge may fail before testing. A checkout or ref may change after a pass.
+            if not isinstance(obj.get("error"), str) or not obj["error"]:
+                raise ValueError
+            if checks is not None:
+                _checks_passed(checks)
+
+
 def main(argv=None):
     try:
-        prefix, args, enforce, probe = _command(sys.argv[1:] if argv is None else argv)
+        prefix, args, action = _command(sys.argv[1:] if argv is None else argv)
         env = {key: os.environ[key] for key in ("HOME", "LIMA_HOME") if key in os.environ}
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         transport = dict(env=env, shell=False, close_fds=True, capture_output=True, cwd="/")
@@ -221,14 +271,7 @@ def main(argv=None):
         obj = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_unique)
         if not isinstance(obj, dict) or not obj or {"host_system", "guest_system"} & obj.keys():
             raise ValueError
-        if enforce and obj.get("limit_mode") != "linux_cgroup_v2":
-            raise ValueError
-        # A failed load probe reports the stage even when initial quota setup failed.
-        if probe and (obj.get("passed") is not (reply.returncode == 0)
-                      or type(obj.get("hard_limits")) is not bool):
-            raise ValueError
-        if enforce and not (probe and reply.returncode) and obj.get("hard_limits") is not True:
-            raise ValueError
+        _confirm(action, obj, reply.returncode)
         obj.update(host_system="Darwin", guest_system="Linux")
         output = json.dumps(obj, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):

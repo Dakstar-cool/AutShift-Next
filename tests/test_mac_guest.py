@@ -26,6 +26,18 @@ QUOTA = ["--cgroup-root", "/sys/fs/cgroup/agent.slice"]
 CWD = ["--cwd", "/srv/проект 'one' & $HOME"]
 CHECK = ["check", *CWD, "--test", "tests/test_gate.py", *QUOTA]
 LIMITS = {"hard_limits": True, "limit_mode": "linux_cgroup_v2"}
+PASSED = {"passed": True, "reason": "passed", "count": 2, "skipped": 0}
+FAILED = {"passed": False, "reason": "test_failed", "count": 2, "skipped": 0}
+RETRY = [*DB, "retry-checks", "--attempt", "edit", "--stopped", *QUOTA]
+MERGE = [*DB, "integrate", "--attempt", "edit", "--branch", "trial", *QUOTA]
+SUCCESSES = {
+    "check": {**LIMITS, **PASSED},
+    "integrate": {**LIMITS, "stage": "integrated", "checks": PASSED, "error": None},
+    "retry-checks": {**LIMITS, "stage": "passed", "checks": PASSED},
+    "start": {**LIMITS, "state": "started", "pid": 42},
+    "serve": {**LIMITS, "state": "stopped"},
+    "probe": {**LIMITS, "passed": True},
+}
 READY = subprocess.CompletedProcess([], 0, b"autshift-linux\n", b"")
 
 
@@ -58,7 +70,7 @@ class MacGuestTests(unittest.TestCase):
     def test_guest_paths_are_single_literal_arguments_without_host_credentials(self):
         env = {"HOME": "/Users/me", "LIMA_HOME": "/Volumes/lima", "OPENAI_API_KEY": "private",
                "PATH": "/untrusted", "SSH_AUTH_SOCK": "private", "LIMA_SHELL_SSH": "private"}
-        failure = {**LIMITS, "passed": False, "reason": "test_failed", "count": 2}
+        failure = {**LIMITS, **FAILED}
         with patch.dict(os.environ, env, clear=True):
             code, result = self.invoke([*DISPATCH, *CHECK], response(failure, 1))
         self.assertEqual(code, 1)
@@ -94,7 +106,7 @@ class MacGuestTests(unittest.TestCase):
                 ["retry-checks", *attempt, "--stopped", *QUOTA],
                 ["integrate", *branch, *attempt, "--attempt", "edit-2", *QUOTA]]:
             with self.subTest(action=args[0]):
-                body = LIMITS if "--cgroup-root" in args else {"state": "ok"}
+                body = SUCCESSES.get(args[0], {"state": "ok"})
                 code, result = self.invoke([*DISPATCH, *DB, *args], response(body))
                 self.assertEqual(code, 0)
                 self.assertEqual(result, {**body, "host_system": "Darwin", "guest_system": "Linux"})
@@ -129,7 +141,8 @@ class MacGuestTests(unittest.TestCase):
                 (DISPATCH, [*DB, "integrate", "--attempt", "edit", "--branch", "trial"]),
                 (DISPATCH, [*DB, "retry-checks", "--attempt", "edit", "--stopped"])):
             with self.subTest(args=args):
-                result = self.invoke(["--systemd-user", *route, *args], response({**LIMITS, "passed": True}))
+                action = "probe" if not args else args[2] if args[0] == "--db" else args[0]
+                result = self.invoke(["--systemd-user", *route, *args], response(SUCCESSES[action]))
                 self.assertEqual(result[0], 0)
                 self.assertIs(result[1]["hard_limits"], True)
                 command = self.run_lima.call_args.args[0]
@@ -197,6 +210,59 @@ class MacGuestTests(unittest.TestCase):
         for code in (2, 3, 4, 255):
             self.assertEqual(self.invoke([*DISPATCH, *CHECK], response(b"", code)), (code, None))
             self.assertEqual(self.run_lima.call_count, 2)
+
+    def test_valid_failures_keep_the_result_even_if_checks_passed_or_never_started(self):
+        for args, details in (
+                (CHECK, {**FAILED, "reason": "timeout", "count": 0}),
+                (RETRY, {"stage": "failed", "error": "test_failed", "checks": FAILED}),
+                (RETRY, {"stage": "failed", "error": "checkout_changed", "checks": PASSED}),
+                (RETRY, {"stage": "failed", "error": "checkout_changed"}),
+                (MERGE, {"stage": "failed", "error": "merge_rejected", "checks": None}),
+                (MERGE, {"stage": "failed", "error": "publish_rejected", "checks": PASSED}),
+                (MERGE, {"stage": "failed", "error": "test_failed", "checks": FAILED})):
+            with self.subTest(details=details):
+                body = {**LIMITS, **details}
+                code, result = self.invoke([*DISPATCH, *args], response(body, 1))
+                self.assertEqual(code, 1)
+                self.assertEqual(result, {**body, "host_system": "Darwin", "guest_system": "Linux"})
+        # A read-only receipt query succeeds even for a failed operation.
+        receipt = {"stage": "failed", "error": "merge_rejected", "checks": None}
+        code, result = self.invoke([*DISPATCH, *DB, "integration", "--branch", "trial"], response(receipt))
+        self.assertEqual((code, result["stage"]), (0, "failed"))
+
+    def test_service_state_and_pid_must_agree_with_the_request(self):
+        for action in ("start", "serve"):
+            argv = [*DISPATCH, *DB, action, *CWD, "--codex", "/opt/bin/codex", *QUOTA]
+            opposite = "start" if action == "serve" else "serve"
+            for body in (LIMITS, SUCCESSES[opposite], {**LIMITS, "state": "starting"}):
+                self.assertEqual(self.invoke(argv, response(body)), (4, None))
+            self.assertEqual(self.invoke(argv, response(SUCCESSES[action], 255)), (255, None))
+            if action == "start":
+                for pid in (None, True, 0, 1, -2, "42"):
+                    self.assertEqual(self.invoke(argv, response({**SUCCESSES[action], "pid": pid})),
+                                     (4, None))
+
+    def test_result_must_match_requested_action_and_real_exit_status(self):
+        test_failure = {**LIMITS, **FAILED}
+        stage_failure = {**LIMITS, "stage": "failed", "checks": FAILED, "error": "test_failed"}
+        for args, action in ((CHECK, "check"), (MERGE, "integrate"), (RETRY, "retry-checks")):
+            success = SUCCESSES[action]
+            failures = [LIMITS, test_failure, stage_failure]
+            if action == "check":
+                failures += [{**success, "passed": 1}, {**success, "reason": "timeout"},
+                             {**success, "count": 0}, {**success, "skipped": False}]
+            else:
+                failures += [{**success, "checks": FAILED}, {**success, "checks": None},
+                             {**success, "error": "checkout_changed"},
+                             SUCCESSES["integrate" if action == "retry-checks" else "retry-checks"]]
+            for body in failures:
+                with self.subTest(action=action, body=body):
+                    self.assertEqual(self.invoke([*DISPATCH, *args], response(body)), (4, None))
+            for code in (1, 2, 3, 4, 255):
+                with self.subTest(action=action, code=code):
+                    self.assertEqual(self.invoke([*DISPATCH, *args], response(success, code)), (code, None))
+            failure = test_failure if action == "check" else stage_failure
+            self.assertEqual(self.invoke([*DISPATCH, *args], response(failure, 3)), (3, None))
 
     def test_unconfirmed_or_downgraded_result_never_passes(self):
         for body in (b"private", b"", b"{}\n{}", [], {}, {"passed": True},

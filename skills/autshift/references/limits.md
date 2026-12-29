@@ -78,3 +78,5 @@ with_limits tests/live_posix.py --live --codex "$(command -v codex)" --memory-mi
 ~~~
 
 The manual GitHub workflow `POSIX limits and live Codex` runs separate tests. Its native chats use an empty profile, the actual Codex App Server and Qwen3 4B Instruct via a loopback Ollama instance. The check compares a proposed budget calculation against the dispatcher using Python syntax trees. It never executes generated text. These jobs do not test ChatGPT sign-in. A Mac guest probe measures a Linux VM and labels the host and guest separately. Emulation is excluded from native architecture results.
+
+To run both checks on one Mac, enable `guest` and `chats`, choose `guest_host` and set `chat_scope` to `guest-host`. The native chat runs first. The guest then runs scheduler tests in a transient user service before setting up the separate delegated domain for the load test. Inspect both steps. A successful native turn gives no information about guest quotas.
