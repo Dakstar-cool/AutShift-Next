@@ -12,6 +12,7 @@ This Windows PowerShell example uses the variables from the parallel guide. Set 
 & $python -I -B $worker --db $db submit-edit --cwd $repo --plan 1 --task parser --attempt p1 --prompt-file $parserBrief --allow-file src/parser.py --check tests/test_parser.py --check-cpu 1 --check-memory-mib 1024
 & $python -I -B $worker --db $db start --cwd $repo --codex $codex --allow-edits --adaptive --jobs 2 --check-jobs 1 --cpu-percent 50 --memory-mib 4096 --reserve-mib 1024 --usage
 & $python -I -B $worker --db $db status
+& $python -I -B $worker --db $db forecast
 & $python -I -B $worker --db $db result --attempt p1
 ~~~
 
@@ -23,6 +24,8 @@ Choose [process limits](limits.md) for execution commands. Windows uses Job Obje
 - `--reserve-mib` leaves a margin in measured available host memory, default 1024 MiB, minimum 256. Each operation requires at least 256 MiB and 1% CPU. Optional `submit-edit` minima `--check-cpu` (whole logical CPUs) and `--check-memory-mib` apply to the check batch. Each must meet or exceed its plan requirement. These options require adaptive dispatch.
 - The scheduler considers goal dependencies, priority and path depth. It can start smaller work while a larger request waits. After eight skips an eligible request gets FIFO precedence. Missing required readings defer the affected operation. Disk space and VRAM are estimates. VRAM must fit on one reported NVIDIA device. Measurements cannot guarantee future availability or reserve hardware.
 - `status` shows decisions and reasons. `result` adds `schedule.operations` with the assigned budgets. With `--usage` in either mode, `schedule.usage` can contain the latest cumulative token counters for a fresh chat's first turn. Missing data or a resumed chat gives no count. Do not treat that as zero or as a measure of remaining account allowance.
+
+Use [`forecast`](recovery.md#read-a-duration-forecast) to compare pending operation estimates with errors measured in this ledger. Adaptive admission records the estimate in `schedule.operations[].forecast`. A cold start has no numeric estimate. Resource decisions use measured capacity independently of the forecast.
 
 ## Pause and recover
 
@@ -37,4 +40,4 @@ Use these commands after `--db $db`. Check `status` before restarting a stopped 
 | Interrupted `checking` with a snapshot | Confirm previous processes stopped. Run `retry-checks --attempt p1 --stopped` with the platform option. The checkout and saved commit must still match. Adaptive retries recheck headroom within the recorded check budget. A Linux cgroup run requires a verified cgroup again. |
 | Other unresolved launch | Inspect the chat and worktree. Only after confirming the writer stopped, use `recover --attempt p1 --stopped` to cancel the attempt. |
 
-`shutdown` drains active work. A failed check also drains the dispatcher. Inspect the result before [integration and acceptance](parallel.md).
+`shutdown` drains active work. A failed check also drains the dispatcher unless it queues an authorized [repair](recovery.md). Follow `repair.latest` in the original attempt's `result`. Restart with `--adaptive --allow-edits` for a pending repair of an adaptive edit. Review the latest result before [integration and acceptance](parallel.md).

@@ -9,6 +9,7 @@ import dispatch_queue as queue
 import ledger
 import operations
 import process_host
+import repair
 import test_runner
 import worktrees
 
@@ -59,6 +60,11 @@ def submit(store, args, prompt, revision):
                 raise ValueError("check minima must meet plan requirements")
         store.db.execute("INSERT INTO dispatch_policy(attempt,check_cpu,check_memory) VALUES(?,?,?)",
                          (args.attempt, cpu, memory))
+    maximum = getattr(args, "max_repairs", 0)
+    if maximum:
+        if any((parent / ".git").exists() for parent in args.db.parents):
+            raise ValueError("store the repair ledger outside existing Git checkouts")
+        repair.authorize(store, args.attempt, maximum, getattr(args, "repair_brief", prompt), paths, tests)
     # Opaque names avoid user-controlled path components and Windows device names.
     target = args.db.parent / ("as-w-" + uuid.uuid4().hex)
     store.db.execute(
@@ -72,7 +78,11 @@ def submit(store, args, prompt, revision):
 def prepare(args, work):
     edit = work["edit"]
     target = Path(edit["worktree"])
-    worktrees.create(args.cwd, target, edit["revision"])
+    if work.get("seeds"):
+        worktrees.create_repair(args.cwd, target, edit["revision"], work["seeds"][-1],
+                                json.loads(edit["paths"]))
+    else:
+        worktrees.create(args.cwd, target, edit["revision"])
     with ledger.session(args.db) as store:
         store.log("worktree_ready", work["attempt"], revision=edit["revision"])
     prompt = (
@@ -99,6 +109,9 @@ def check(args, work, result):
             store.log("worker_checks_started", attempt)
     try:
         snap = worktrees.snapshot(args.cwd, target, edit["revision"], json.loads(edit["paths"]))
+        if any(worktrees.same_tree(args.cwd, snap["commit"], seed) for seed in work.get("seeds", [])):
+            return {"stage": "failed", "error": "repeated_snapshot",
+                    "snapshot": snap["commit"], "files": snap["files"]}
     except (ValueError, OSError):
         return {"stage": "failed", "error": "snapshot_rejected"}
     with ledger.session(args.db) as store:
@@ -111,18 +124,21 @@ def check(args, work, result):
             store.log("checks_queued", attempt)
             return {"stage": "waiting"}
     return _test(args.cwd, target, edit["revision"], snap, json.loads(edit["tests"]),
-                 args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None))
+                 args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None),
+                 diagnose=work.get("diagnose", False))
 
 
-def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root=None):
+def _test(repo, target, revision, snap, tests, cpu, memory, timeout, cgroup_root=None, *, diagnose=False):
     outcome = {"stage": "failed", "snapshot": snap["commit"], "files": snap["files"]}
     try:
-        checks = test_runner.run(target, tests, cpu, memory, timeout, cgroup_root=cgroup_root)
+        checks = test_runner.run(target, tests, cpu, memory, timeout, cgroup_root=cgroup_root,
+                                 **({"identify_failure": True} if diagnose else {}))
         outcome["checks"] = checks
-        if not checks["passed"]:
-            outcome["error"] = checks["reason"]
-        elif worktrees.base(target) != snap["commit"] or worktrees.base(repo) != revision:
+        if (checks["passed"] or diagnose and checks["reason"] == "test_failed") and (
+                worktrees.base(target) != snap["commit"] or worktrees.base(repo) != revision):
             outcome["error"] = "checkout_changed"
+        elif not checks["passed"]:
+            outcome["error"] = checks["reason"]
         else:
             outcome["stage"] = "passed"
     except (ValueError, OSError):
@@ -139,7 +155,8 @@ def run_saved(args, work):
     try:
         worktrees.verify_saved(args.cwd, target, revision, snap["commit"])
         outcome = _test(args.cwd, target, revision, snap, json.loads(edit["tests"]),
-                        args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None))
+                        args.cpu_percent, args.memory_mib, args.timeout, getattr(args, "cgroup_root", None),
+                        diagnose=work.get("diagnose", False))
     except (ValueError, OSError):
         outcome = {"stage": "failed", "error": "checkout_changed",
                    "snapshot": snap["commit"], "files": snap["files"]}
@@ -191,5 +208,7 @@ def record(store, attempt, outcome):
         (stage, outcome.get("snapshot"), ledger.encode(outcome.get("files")),
          ledger.encode(outcome.get("checks")), error, attempt))
     store.log("edit_finished", attempt, **outcome)
+    if repair.after_checks(store, attempt, outcome):
+        return
     if error:
         store.db.execute("UPDATE dispatcher SET shutdown=1,error=?", (error,))

@@ -7,6 +7,7 @@ import os
 from types import SimpleNamespace
 
 import build_profiles
+import forecast
 import ledger
 import resources
 import scheduling
@@ -26,6 +27,7 @@ def setup(store):
     )""")
     store.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_operation_per_attempt
                        ON dispatch_operations(attempt) WHERE ended IS NULL""")
+    forecast.setup(store)
 
 
 def available(store):
@@ -67,6 +69,7 @@ def describe(store, key):
     result["operations"] = [dict(op) | {"details": json.loads(op["details"]) if op["details"] else None}
                             for op in store.db.execute(
         "SELECT * FROM dispatch_operations WHERE attempt=? ORDER BY id", (key,))]
+    forecast.annotate(store, key, result["operations"])
     return result
 
 
@@ -75,10 +78,23 @@ def stamp():
 
 
 def finish(store, attempt, state, details=None):
-    if available(store):
-        store.db.execute("""UPDATE dispatch_operations SET state=?,ended=?,details=?
-                            WHERE attempt=? AND ended IS NULL""",
-                         (state, stamp(), ledger.encode(details), attempt))
+    if not available(store):
+        return
+    active = store.db.execute("""SELECT id,started FROM dispatch_operations
+                                 WHERE attempt=? AND ended IS NULL""", (attempt,)).fetchone()
+    if not active:
+        return
+    ended = stamp()
+    store.db.execute("""UPDATE dispatch_operations SET state=?,ended=?,details=? WHERE id=?""",
+                     (state, ended, ledger.encode(details), active["id"]))
+    observed = forecast.finish(store, active, ended)
+    if observed:
+        row = store.db.execute("SELECT decision FROM dispatch_policy WHERE attempt=?", (attempt,)).fetchone()
+        if row and row["decision"]:
+            decision = json.loads(row["decision"])
+            decision["forecast"] = observed
+            store.db.execute("UPDATE dispatch_policy SET decision=? WHERE attempt=?",
+                             (ledger.encode(decision), attempt))
 
 
 def snapshot(args, gpu):
@@ -97,8 +113,7 @@ def _kind(edit):
         return "review"
     if edit["stage"] == "queued":
         return "edit"
-    kinds = {build_profiles.parse(spec).kind for spec in json.loads(edit["tests"])}
-    return "build-test" if kinds & {"ctest", "gradle", "cargo", "go"} else "test"
+    return forecast.check_kind(build_profiles.parse(spec).kind for spec in json.loads(edit["tests"]))
 
 
 def retry_budget(args, repo, item, limits):
@@ -140,10 +155,11 @@ def next_operation(store, args, readings):
     busy = sum(op["kind"] in ("test", "build-test") for op in active)
     waiting = []
     kinds = {}
+    signatures = {}
     blocked = {}
     overrides = {}
     rows = store.db.execute(
-        """SELECT j.attempt,j.seq,j.state,a.task,p.priority,p.paused,p.check_cpu,p.check_memory,
+        """SELECT j.attempt,j.seq,j.state,j.model,a.task,p.priority,p.paused,p.check_cpu,p.check_memory,
                   coalesce(p.skips,0) AS skips
            FROM dispatch_jobs j JOIN attempts a ON a.id=j.attempt
            LEFT JOIN dispatch_policy p ON p.attempt=j.attempt
@@ -153,6 +169,7 @@ def next_operation(store, args, readings):
         key = item["attempt"]
         edit = store.edit(key)
         kind = kinds[key] = _kind(edit)
+        signatures[key] = forecast.signature(kind, item["model"], edit["tests"] if edit else None)
         if item["paused"]:
             blocked[key] = "paused"
         elif edit and not args.allow_edits:
@@ -180,10 +197,13 @@ def next_operation(store, args, readings):
                                 reserve_mib=getattr(args, "reserve_mib", None) or 1024)
     choices.extend({"attempt": key, "decision": "wait", "reasons": [reason]}
                    for key, reason in blocked.items())
+    started = stamp()
+    predictions = forecast.predict(store, signatures, started)
     chosen = None
     for decision in choices:
         key = decision["attempt"]
         decision["kind"] = kinds[key]
+        decision["forecast"] = predictions[key]
         if decision["decision"] == "start":
             if chosen is None:
                 chosen = decision
@@ -199,10 +219,11 @@ def next_operation(store, args, readings):
         store.db.execute("UPDATE dispatch_policy SET skips=0 WHERE attempt=?", (key,))
         mode = ("linux_cgroup_v2" if getattr(args, "cgroup_root", None) else
                 "windows_job" if os.name == "nt" else "portable")
-        store.db.execute("""INSERT INTO dispatch_operations
-                            (attempt,kind,state,started,cpu_percent,memory_mib,limit_mode,reserve_mib)
-                            VALUES(?,?,'running',?,?,?,?,?)""",
-                         (key, chosen["kind"], stamp(), chosen["cpu_percent"], chosen["memory_mib"], mode,
-                          getattr(args, "reserve_mib", None) or 1024))
+        operation = store.db.execute("""INSERT INTO dispatch_operations
+            (attempt,kind,state,started,cpu_percent,memory_mib,limit_mode,reserve_mib)
+            VALUES(?,?,'running',?,?,?,?,?)""",
+            (key, chosen["kind"], started, chosen["cpu_percent"], chosen["memory_mib"], mode,
+             getattr(args, "reserve_mib", None) or 1024))
+        forecast.record(store, operation.lastrowid, chosen["forecast"])
         store.log("operation_start", key, decision=chosen)
     return chosen

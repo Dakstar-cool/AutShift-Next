@@ -23,6 +23,8 @@ uv run --offline --python 3.12 python -I -B $worker --db $db submit-edit --cwd $
 
 Each submission pins the current clean HEAD and checks prerequisites on that commit. Relative paths use forward slashes. Repeat `--allow-file` up to 64 times. Select a [check profile](portable.md) using `--check` or keep the legacy `--test tests/test_name.py` syntax. Test files can be outside the editable list. There must be 1–16 distinct checks per batch, including the combined batch. The coordinator accepts a visible `--model` or uses the account catalog default.
 
+The examples allow edits to tests and leave automatic repairs off. To [authorize up to three repairs](recovery.md), remove all check inputs from the editable list, select only explicit unittest, pytest or Node test files and set `--max-repairs` on the original submission. You can add broader checks at integration.
+
 ## Start and observe
 
 ~~~powershell
@@ -40,7 +42,7 @@ On Linux, add `--cgroup-root "$domain"` to `start` or `serve`, where `domain` is
 
 Inspect `limit_mode` and `hard_limits` on startup and `limits` on each attempt. In portable mode, budgets still affect admission. Linux attempts to restrict CPU affinity. Cleanup targets the original POSIX process group and may miss detached descendants.
 
-A successful turn is only the first step. AutShift verifies the worktree identity, detached HEAD, index and actual changes. The worker must leave unstaged, nonempty changes. A validated snapshot is committed locally and recorded before the coordinator runs the tests. Each profile must include a passing case. Failing, empty, missing or entirely skipped files stop promotion. The dispatcher drains on a failed check. Existing active peers may finish.
+A successful turn is only the first step. AutShift verifies the worktree identity, detached HEAD, index and actual changes. The worker must leave unstaged, nonempty changes. A validated snapshot is committed locally and recorded before the coordinator runs the tests. Each profile must include a passing case. Failing, empty, missing or entirely skipped files stop promotion. A failed check drains the dispatcher unless it queues an authorized repair. Active peers may finish.
 
 Inspect `edit.stage`, `edit.error`, `edit.snapshot`, `edit.files` and `edit.checks`. A completed chat with a rejected patch is ineligible for integration. Inspect the snapshot diff and confirm the tests exercise the requested behavior. Use `shutdown` to drain active jobs and keep pending work queued. Wait for `status.active` to become false before integrating.
 
@@ -68,7 +70,7 @@ Use `shift.py accept` with independent evidence for the tested integration commi
 | Adaptive `edit.stage` is `waiting` | Release an explicit pause with `resume --attempt p1`. If the service exited, restart it with `--adaptive --allow-edits` and the same platform settings. No new chat is needed. |
 | The dispatcher stopped while `edit.stage` was `checking` and a snapshot exists | Confirm old processes stopped. Run `retry-checks --attempt p1 --stopped` with the platform's execution option. The saved commit and source must still match. Only tests are repeated. |
 | Other interrupted dispatch with uncertain effects | Inspect the worktree and chat. Once confirmed stopped, use `recover --attempt p1 --stopped` for each unresolved job. Start a fresh attempt if needed. |
-| A finished edit failed a check | Inspect the retained worktree and failure reason. Confirm the old writer stopped, use `shift.py stop --attempt p1 --stopped` and submit a new attempt. |
+| A finished edit failed a check | If `result` contains `repair`, follow `repair.latest` first. Leave pending repairs to the dispatcher. If the last attempt failed with no successor, inspect the retained worktree, confirm the writer stopped, use `shift.py --db PATH stop --attempt ID --stopped` on that attempt and submit a new ID if needed. |
 | `pending_integrations` remains after a crash | When the service lock is free, run `recover-integration --branch qa`. It checks the intended commit against the actual ref. It never writes the ref again. |
 | Integration failed | Inspect the isolated candidate, reconcile any conflicts, fix the affected attempts and rerun with a fresh branch name. Existing worktrees and failed receipts remain available. |
 

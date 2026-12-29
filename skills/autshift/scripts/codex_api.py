@@ -471,9 +471,16 @@ class Client:
             raise
 
     def wait(self, thread, turn, timeout, control=None, acknowledged=None):
-        """Wait up to timeout seconds, then allow up to five seconds for a confirmed stop."""
+        """Allow five seconds for a confirmed stop. Mark late completions with timed_out."""
         target = (_id(thread), _id(turn))
         stop_at = time.monotonic() + _seconds(timeout)
+
+        def finish(verdict, observed):
+            # Keep the actual outcome, even if it raced the timeout interrupt.
+            if verdict["status"] == "completed" and observed >= stop_at:
+                verdict["timed_out"] = True
+            return verdict
+
         end = stop_at + 5
         check_at = time.monotonic() + 2
         control_at = 0
@@ -498,7 +505,8 @@ class Client:
                 if history or terminal:
                     verdict = history or terminal
                     verdict["text"] = verdict["text"] or (terminal or {}).get("text") or text
-                    return verdict
+                    # A slow history read must not turn an on-time notification into a timeout.
+                    return finish(verdict, now if terminal else time.monotonic())
                 check_at = time.monotonic() + 2
             if stopping:
                 action = None
@@ -519,7 +527,7 @@ class Client:
                 _, terminal = self._control_rpc("turn/interrupt", {"threadId": thread, "turnId": turn},
                                                 thread, turn, end)
                 if terminal:
-                    return terminal
+                    return finish(terminal, time.monotonic())
                 if action == "interrupt":
                     _acknowledge(acknowledged, "interrupt")
                 stopping = True
@@ -529,7 +537,7 @@ class Client:
                     "turn/steer", {"threadId": thread, "expectedTurnId": turn,
                                    "input": _input(action["steer"])}, thread, turn, end)
                 if terminal:
-                    return terminal
+                    return finish(terminal, time.monotonic())
                 if reply.get("turnId") != turn:
                     raise RuntimeError("Codex steering target mismatch")
                 _acknowledge(acknowledged, "steer")

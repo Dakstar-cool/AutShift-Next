@@ -9,7 +9,7 @@ AutShift coordinates development in Codex from a plan you approve. It assigns in
 
 This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite and checks evidence against a specific build. On Windows, Linux and macOS, independent Codex chats can edit separate Git worktrees, run their assigned tests and contribute to a locally tested integration branch.
 
-[Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Adaptive dispatch](skills/autshift/references/adaptive.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Adaptive dispatch](skills/autshift/references/adaptive.md) · [Repairs and forecasts](skills/autshift/references/recovery.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -119,6 +119,8 @@ With `--cgroup-root`, a short-lived process verifies that the dispatcher can pla
 Follow the [PowerShell walkthrough](skills/autshift/references/parallel.md) to queue approved edits with exact file lists and required `--check` profiles. Use `--allow-edits --jobs 2` for two workers. By default, the dispatcher divides the CPU and memory budgets across the configured slots, checks the changes and runs tests in each worker's worktree. The `integrate` command retests the combined result before creating a new local `autshift/` branch. Your checkout stays on its original commit.
 
 Use [adaptive dispatch](skills/autshift/references/adaptive.md) with `--adaptive --check-jobs 1` to queue checks separately and run one batch at a time while other slots remain available for edits or reviews. This mode requires `psutil`. You can pause the next operation and resume it from the saved snapshot.
+
+To authorize [one repair after a confirmed test failure](skills/autshift/references/recovery.md), add `--max-repairs 1` to `submit-edit` and keep checks outside the editable files. The default is zero. Each repair opens a new chat on a fresh worktree with the previous changes. Review `repair.latest` before selecting an attempt for integration. Use `dispatcher.py --db PATH forecast` to see estimated operation times and measured errors from this ledger's adaptive runs.
 
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 

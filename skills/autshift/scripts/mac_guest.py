@@ -62,7 +62,7 @@ except (ImportError, OSError, RuntimeError, ValueError):
 _LIMITS = {"--cpu-percent", "--memory-mib", "--timeout"}
 _TESTS = {"--test", "--check"}
 _FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage"}
-_PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file"}
+_PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file"}
 _SUBMIT = {"--cwd", "--prompt-file", "--plan", "--task", "--attempt"}
 _WORKER = ({"--cwd", "--codex", "--cgroup-root"}, _LIMITS | {"--jobs", "--idle", "--allow-edits",
                                                                       "--adaptive", "--usage", "--check-jobs",
@@ -71,12 +71,14 @@ _WORKER = ({"--cwd", "--codex", "--cgroup-root"}, _LIMITS | {"--jobs", "--idle",
 _ACTIONS = {
     "check": ({"--cwd", "--cgroup-root"}, _LIMITS | _TESTS),
     "submit": (_SUBMIT, {"--candidate", "--resume-from", "--model"}),
-    "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | {"--model", "--check-cpu", "--check-memory-mib"}),
+    "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | {"--model", "--check-cpu", "--check-memory-mib",
+                                                        "--max-repairs", "--repair-file"}),
     "integrate": ({"--branch", "--attempt", "--cgroup-root"}, _LIMITS | _TESTS),
     "integration": ({"--branch"}, set()),
     "recover-integration": ({"--branch"}, set()),
     "serve": _WORKER,
     "start": _WORKER,
+    "forecast": (set(), set()),
     "status": (set(), set()),
     "result": ({"--attempt"}, set()),
     "pause": ({"--attempt"}, set()),

@@ -10,7 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autshift/scripts"))
@@ -449,9 +449,37 @@ class ClientTests(unittest.TestCase):
         self.server.before["turn/interrupt"] = [notice(items=[message("just finished")])]
         receipts = []
         result = self.client.wait("t", "u", 0.02, acknowledged=receipts.append)
-        self.assertEqual(result, {"status": "completed", "text": "just finished"})
+        self.assertEqual(result, {"status": "completed", "text": "just finished", "timed_out": True})
         self.assertEqual(receipts, [])
         self.assertEqual(len(self.server.calls("turn/interrupt")), 1)
+
+    def test_timeout_interrupt_rejected_after_completion_preserves_timeout(self):
+        self.start()
+        self.server.fail.add("turn/interrupt")
+        self.server.thread["turns"] = [notice(items=[message("late")])["params"]["turn"]]
+        self.assertEqual(self.client.wait("t", "u", 0.02),
+                         {"status": "completed", "text": "late", "timed_out": True})
+        self.assertEqual(len(self.server.calls("turn/interrupt")), 1)
+
+    def test_timeout_interruption_keeps_the_normal_terminal_shape(self):
+        self.start()
+        self.server.before["turn/interrupt"] = [notice("interrupted")]
+        self.assertEqual(self.client.wait("t", "u", 0.02), {"status": "interrupted", "text": ""})
+
+    def test_on_time_completion_with_slow_confirmation_is_not_late(self):
+        self.start()
+        self.server.emit(notice())
+        offset = 0
+        read = self.client.read
+
+        def slow(*args, **kwargs):
+            nonlocal offset
+            offset += 3
+            return read(*args, **kwargs)
+
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset)
+        with patch.object(codex_api, "time", clock), patch.object(self.client, "read", slow):
+            self.assertEqual(self.client.wait("t", "u", 1), {"status": "completed", "text": ""})
 
     def test_control_requires_matching_successful_acknowledgement(self):
         self.start()
@@ -514,3 +542,40 @@ class ClientTests(unittest.TestCase):
         self.server.before["thread/read"] = [b'{"id":2,"id":2,"result":{}}\n']
         with self.assertRaises(RuntimeError):
             self.client.read("t")
+
+
+class RepairTimeoutTests(unittest.TestCase):
+    def test_only_a_late_repairable_turn_revokes_authorization_before_checks(self):
+        scripts = Path(__file__).resolve().parents[1] / "skills/autshift/scripts"
+        with patch.object(sys, "path", [str(scripts), *sys.path]):
+            import dispatcher
+            import repair
+
+        args = SimpleNamespace(db=None, timeout=1)
+        work = dict(attempt="a", prompt="edit", model=None, thread=None, edit={"revision": "base"})
+        for diagnose, late in ((True, True), (True, False), (False, True)):
+            with (self.subTest(diagnose=diagnose, late=late),
+                  patch.object(dispatcher, "worker") as worker,
+                  patch.object(dispatcher, "queue"),
+                  patch.object(dispatcher.ledger, "session") as session,
+                  patch.object(dispatcher.edit_jobs, "prepare", return_value=(Path.cwd(), "edit")),
+                  patch.object(dispatcher.edit_jobs, "check") as check,
+                  patch.object(repair, "close") as close):
+                client = MagicMock()
+                worker.return_value.__enter__.return_value = (MagicMock(), client)
+                store = session.return_value.__enter__.return_value
+                result = {"status": "completed", "text": "finished"}
+                if late:
+                    result["timed_out"] = True
+                client.wait.return_value = result
+
+                def verify_boundary(*_):
+                    if diagnose and late:
+                        close.assert_called_once_with(store, "a", "turn_timeout")
+                    else:
+                        close.assert_not_called()
+                    return {"stage": "waiting"}
+
+                check.side_effect = verify_boundary
+                dispatcher.execute(args, work | {"diagnose": diagnose})
+                check.assert_called_once()

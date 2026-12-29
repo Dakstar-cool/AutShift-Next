@@ -73,6 +73,10 @@ def cli():
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
     edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
     checks(edit)
+    edit.add_argument("--max-repairs", type=int, choices=range(4), default=0,
+                      help="additional fresh edit attempts after test_failed (default 0)")
+    edit.add_argument("--repair-file", type=Path,
+                      help="trusted UTF-8 repair brief, replaces the original brief for retries")
     edit.add_argument("--check-cpu", type=int, help="adaptive minimum logical CPUs during checks")
     edit.add_argument("--check-memory-mib", type=int, help="adaptive minimum MiB during checks")
     integrate = command("integrate", "Retest selected edits together and create a local branch")
@@ -97,6 +101,7 @@ def cli():
         worker.add_argument("--idle", type=int, default=60, help="exit after N idle seconds")
         if action == "serve":
             worker.add_argument("--token", help=argparse.SUPPRESS)
+    command("forecast", "Summarize measured operation times and forecast accuracy")
     command("status", "List jobs for the current plan")
     command("result", "Read one stored outcome and answer", attempt=True)
     command("interrupt", "Cancel a queued job or request turn/interrupt", attempt=True)
@@ -266,6 +271,11 @@ def execute(args, work):
             result = client.wait(thread, turn, args.timeout,
                                  lambda: queue.consume(args.db, attempt),
                                  lambda action: queue.acknowledge(args.db, attempt, action))
+            if work.get("diagnose") and result["status"] == "completed" and result.get("timed_out"):
+                import repair
+                with ledger.session(args.db) as store:
+                    repair.close(store, attempt, "turn_timeout")
+                    store.log("repair_stopped", attempt, reason="turn_timeout")
             if measure:
                 usage = client.usage(thread, turn)
                 if usage is not None:
@@ -329,7 +339,8 @@ def dispatch_loop(args, token):
                 with ledger.session(args.db) as store:
                     work = queue.take(store, token, per_job.cpu_percent, per_job.memory_mib,
                                       slots, getattr(args, "allow_edits", False),
-                                      adaptive=args if adaptive else None, readings=readings)
+                                      adaptive=args if adaptive else None, readings=readings,
+                                      **quota_options(args))
                 if work == "shutdown":
                     draining = True
                     break
@@ -436,6 +447,10 @@ def run(args):
             raise ValueError("use a timeout of 1..86400 seconds")
         with queue.exclusive(args.db):
             return execution_result(args, edit_jobs.retry(args))
+    if action == "forecast":
+        import forecast
+        with ledger.session(args.db, readonly=True) as store:
+            return forecast.report(store)
     if action == "status":
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
@@ -453,6 +468,10 @@ def run(args):
     if hasattr(args, "prompt_file"):
         prompt = prompt_file(args.prompt_file)
     if action == "submit-edit":
+        if getattr(args, "repair_file", None) is not None:
+            if not args.max_repairs:
+                raise ValueError("--repair-file requires --max-repairs 1..3")
+            args.repair_brief = prompt_file(args.repair_file)
         revision = worktrees.base(args.cwd)
     with ledger.session(args.db, readonly=action == "result") as store:
         if action == "submit-edit":

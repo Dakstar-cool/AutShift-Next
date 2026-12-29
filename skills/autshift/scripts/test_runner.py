@@ -68,7 +68,7 @@ def _suite(name, result):
     spec.loader.exec_module(module)
     suite = unittest.TestLoader().loadTestsFromModule(module)
     suite.run(result)
-    if result.errors:
+    if result.errors or result.unexpectedSuccesses:
         return "test_error"
     if not result.wasSuccessful():
         return "test_failed"
@@ -123,7 +123,7 @@ def _one(root, name, cpu_percent, memory_mib, deadline, cgroup_root):
 
 
 def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout: int,
-        *, cgroup_root=None) -> dict:
+        *, cgroup_root=None, identify_failure=False) -> dict:
     """Run explicit profiles under a shared deadline. Stop at the first failure."""
     profiles = [build_profiles.parse(name) for name in validate_tests(tests)]
     if (any(type(n) is not int or n <= 0 for n in (cpu_percent, memory_mib, timeout))
@@ -142,7 +142,7 @@ def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout:
             for name in profile.inputs:
                 if issue := _check_path(root, name):
                     return summary(issue)
-        for profile in profiles:
+        for spec, profile in zip(tests, profiles, strict=True):
             for name in profile.inputs:
                 if issue := _check_path(root, name):
                     return summary(issue)
@@ -158,6 +158,10 @@ def run(cwd: Path, tests: list[str], cpu_percent: int, memory_mib: int, timeout:
             if time.monotonic() > deadline:
                 return summary("timeout")
             if reason != "passed":
+                # Only echo a validated operator-supplied spec, never a child's log.
+                if (identify_failure and reason == "test_failed" and ran > ignored >= 0
+                        and profile.kind in build_profiles.REPAIR_PROFILES):
+                    return summary(reason) | {"failed_check": spec}
                 return summary(reason)
     except subprocess.TimeoutExpired:
         return summary("timeout")

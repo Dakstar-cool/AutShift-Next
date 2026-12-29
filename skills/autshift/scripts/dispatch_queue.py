@@ -8,6 +8,7 @@ from pathlib import Path
 
 import ledger
 import operations
+import repair
 import verify
 
 
@@ -61,6 +62,7 @@ def setup(store, cwd):
     if Path(service(store)["cwd"]) != cwd:
         raise ledger.Conflict("ledger bound to a different working directory")
     operations.setup(store)
+    repair.setup(store)
 
 
 def service(store):
@@ -149,7 +151,8 @@ def begin(store, token):
     store.log("dispatcher_start", pid=os.getpid())
 
 
-def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *, adaptive=None, readings=None):
+def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
+         adaptive=None, readings=None, cgroup_root=None):
     info = service(store)
     if info["token"] != token or info["shutdown"]:
         return "shutdown"
@@ -176,6 +179,7 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *, ad
             store.db.execute("UPDATE edits SET stage='checking' WHERE attempt=?", (row["attempt"],))
             store.log("worker_checks_started", row["attempt"])
             return {"attempt": row["attempt"], "edit": dict(edit), "checks_only": True,
+                    "diagnose": repair.describe(store, row["attempt"]) is not None,
                     "cpu_percent": cpu_percent, "memory_mib": memory_mib}
     else:
         if len(active) >= jobs:
@@ -216,6 +220,9 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *, ad
     return {"attempt": attempt, "prompt": row["prompt"], "model": row["model"],
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "edit": dict(edit) if edit else None,
+            "diagnose": bool(edit and repair.describe(store, attempt)),
+            "seeds": repair.sources(store, attempt, cgroup_root, adaptive=adaptive is not None)
+            if edit else [],
             "thread": parent["thread"] if parent else None,
             "turn": parent["turn"] if parent else None}
 
@@ -235,7 +242,8 @@ def opened(store, attempt, thread, limits, model):
     store.db.execute("UPDATE dispatch_jobs SET thread=?,limits=?,model=? WHERE attempt=?",
                      (thread, ledger.encode(limits), model, attempt))
     store.log("worker_open", attempt, thread=thread, limits=limits, model=model)
-    if row["control"]:
+    series = repair.describe(store, attempt) if service(store)["shutdown"] else None
+    if row["control"] or (series and series["parent"]):
         cancel(store, attempt)
         return False
     return True
@@ -260,6 +268,7 @@ def finish(store, attempt, thread, turn, outcome, text, error=None):
 
 
 def uncertain(store, attempt, error):
+    repair.close(store, attempt, "uncertain")
     operations.finish(store, attempt, "uncertain")
     store.db.execute(
         """UPDATE dispatch_jobs SET state='uncertain',error=? WHERE attempt=?
@@ -270,6 +279,7 @@ def uncertain(store, attempt, error):
 
 def cancel(store, attempt):
     operations.finish(store, attempt, "cancelled")
+    repair.close(store, attempt, "cancelled")
     if store.edit(attempt):
         store.db.execute("UPDATE edits SET stage='cancelled' WHERE attempt=?", (attempt,))
     store.db.execute(
@@ -347,6 +357,8 @@ def show(store, attempt=None):
             for name in ("paths", "tests", "files", "checks"):
                 if edit[name] is not None:
                     data["edit"][name] = json.loads(edit[name])
+        if edit and (series := repair.describe(store, attempt)):
+            data["repair"] = series
         if operations.available(store):
             data["schedule"] = operations.describe(store, attempt)
         return data
@@ -359,6 +371,14 @@ def show(store, attempt=None):
         stages = dict(store.db.execute("SELECT attempt,stage FROM edits"))
         for item in jobs:
             item["edit_stage"] = stages.get(item["attempt"])
+    if repair.available(store):
+        links = {r["attempt"]: r for r in store.db.execute(
+            """SELECT r.attempt,r.root,r.generation,r.maximum,r.reason FROM edit_repairs r
+               JOIN attempts a ON a.id=r.attempt WHERE a.plan=?""", (store.version,))}
+        for item in jobs:
+            if entry := links.get(item["attempt"]):
+                item.update(repair_root=entry["root"], repair_number=entry["generation"],
+                            max_repairs=entry["maximum"], repair_reason=entry["reason"])
     if operations.available(store):
         policies = {r["attempt"]: r for r in store.db.execute(
             "SELECT p.* FROM dispatch_policy p JOIN attempts a ON a.id=p.attempt WHERE a.plan=?",

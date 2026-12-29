@@ -16,6 +16,8 @@ import native_profiles
 import process_host
 
 
+# Only these profiles identify exact test inputs and distinguish observed failures.
+REPAIR_PROFILES = ("unittest", "pytest", "node")
 _FILE = re.compile(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _DEVICE = re.compile(r"con|prn|aux|nul|(?:com|lpt)[0-9]", re.I)
 _GRADLE = re.compile(
@@ -64,29 +66,35 @@ def parse(spec: str) -> Profile:
     raise ValueError("expected unittest, pytest, node, gradle, ctest, go or cargo check")
 
 
-def junit(files):
-    """Count real cases, excluding skips as evidence. Bound total XML and reject DTDs."""
-    count = skipped = 0
+def _documents(files):
+    """Bound total XML and reject linked reports, DTDs and wide encodings."""
     budget = _REPORT_BYTES
+    for report in files:
+        if (report.is_symlink() or not report.is_file() or report.stat().st_nlink != 1
+                or report.stat().st_size > budget):
+            raise ValueError("unsafe report")
+        with report.open("rb") as stream:
+            raw = stream.read(budget + 1)
+        budget -= len(raw)
+        if budget < 0 or b"<!DOCTYPE" in raw or b"\0" in raw:
+            raise ValueError("unsupported report")
+        document = ElementTree.fromstring(raw)
+        if document.tag not in ("testsuite", "testsuites"):
+            raise ValueError("unknown report")
+        yield document
+
+
+def junit(files):
+    """Count real cases, excluding skips as evidence. Only a clean report proves a pass."""
+    count = skipped = 0
     try:
-        for report in files:
-            if (report.is_symlink() or not report.is_file() or report.stat().st_nlink != 1
-                    or report.stat().st_size > budget):
-                return "runner_error", 0, 0
-            with report.open("rb") as stream:
-                raw = stream.read(budget + 1)
-            budget -= len(raw)
-            if budget < 0 or b"<!DOCTYPE" in raw or b"\0" in raw:
-                return "runner_error", 0, 0
-            document = ElementTree.fromstring(raw)
-            if document.tag not in ("testsuite", "testsuites"):
-                return "runner_error", 0, 0
+        for document in _documents(files):
             for node in document.iter():
                 if node.tag in ("error", "failure"):
-                    return "test_failed", count, skipped
+                    return "test_failed", 0, 0
                 if node.tag in ("testsuite", "testsuites"):
                     if int(node.get("failures", "0")) or int(node.get("errors", "0")):
-                        return "test_failed", count, skipped
+                        return "test_failed", 0, 0
                 if node.tag == "testcase":
                     count += 1
                     if node.find("skipped") is not None or node.get("status", "").lower() in (
@@ -95,6 +103,61 @@ def junit(files):
     except (ElementTree.ParseError, OSError, LookupError, ValueError):
         return "runner_error", 0, 0
     return ("passed" if count > skipped else "all_skipped" if count else "no_tests"), count, skipped
+
+
+def _pytest_result(code, report):
+    """Use a fresh private report. Exit 1 alone also covers fixture errors."""
+    if code == 0:
+        return junit([report])
+    if code == 5:
+        return "no_tests", 0, 0
+    invalid = ("test_error", 0, 0)
+    if code != 1:
+        return invalid
+    try:
+        document, = _documents([report])
+        # Pytest writes one suite. Count actual failures attached to runnable
+        # cases, rejecting mixed setup, collection or teardown errors.
+        suite = document
+        if document.tag == "testsuites":
+            suite, = document
+        if (suite.tag != "testsuite" or suite.find(".//testsuite") is not None
+                or document.find(".//error") is not None):
+            return invalid
+        cases = suite.findall("testcase")
+        if len(cases) != len(document.findall(".//testcase")):
+            return invalid
+        failures = skipped = 0
+        for case in cases:
+            if case.get("status", "run") != "run":
+                return invalid
+            fail, skip = len(case.findall("failure")), len(case.findall("skipped"))
+            if fail + skip > 1:
+                return invalid
+            failures += fail
+            skipped += skip
+        if (not failures or failures != len(document.findall(".//failure"))
+                or skipped != len(document.findall(".//skipped"))):
+            return invalid
+        counts = dict(tests=len(cases), skipped=skipped, failures=failures, errors=0)
+        for node in (document, suite):
+            if any(int(node.get(key, value)) != value for key, value in counts.items()):
+                return invalid
+        return "test_failed", len(cases), skipped
+    except (ElementTree.ParseError, OSError, LookupError, ValueError):
+        return invalid
+
+
+def _node_result(code, raw):
+    frame = re.fullmatch(rb"([0-9]{1,9}) ([0-9]{1,9}) ([0-9]{1,9})", raw)
+    if frame:
+        count, skipped, failures = map(int, frame.groups())
+        if code == 1 and 0 < failures <= count - skipped:
+            return "test_failed", count, skipped
+        if code == 0 and not failures and skipped <= count:
+            return ("passed" if count > skipped else "all_skipped" if count else "no_tests",
+                    count, skipped)
+    return "runner_error", 0, 0
 
 
 def _reports(root, task):
@@ -162,20 +225,11 @@ def run(root, profile, cpu_percent, memory_mib, deadline, cgroup_root=None):
                 worker = Path(__file__).resolve().with_name("pytest_worker.py")
                 code, _ = execute("python", "-I", "-B", str(worker), "-p", "no:cacheprovider",
                                   "-q", "--junitxml=" + str(report), "--", profile.inputs[0])
-                if code == 5:
-                    return "no_tests", 0, 0
-                return ("test_failed", 0, 0) if code else junit([report])
+                return _pytest_result(code, report)
             if profile.kind == "node":
                 code, raw = execute("node", str(Path(__file__).with_name("node_tests.cjs").resolve()),
                                     profile.inputs[0])
-                if code:
-                    return "test_failed", 0, 0
-                frame = re.fullmatch(rb"([0-9]{1,9}) ([0-9]{1,9})", raw)
-                if not frame:
-                    return "runner_error", 0, 0
-                count, skipped = map(int, frame.groups())
-                return ("passed" if count > skipped else "all_skipped" if count else "no_tests",
-                        count, skipped)
+                return _node_result(code, raw)
             return native_profiles.run(profile.kind, scratch, execute, junit)
     except FileNotFoundError:
         return "tool_missing", 0, 0

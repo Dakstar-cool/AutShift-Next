@@ -99,12 +99,16 @@ def _plain(path):
     return path.resolve(strict=False) if os.name == "nt" else path
 
 
-@_safe
-def base(repo: Path) -> str:
-    root = _plain(repo)
+def _check_config(root):
     if _git(root, "config", "--name-only", "--get-regexp",
             r"^(filter\..*\.(smudge|clean|process)|merge\..*\.driver)$", missing=True):
         raise ValueError("external Git filters or merge drivers are unsupported")
+
+
+@_safe
+def base(repo: Path) -> str:
+    root = _plain(repo)
+    _check_config(root)
     return sources.git_candidate(root)
 
 
@@ -220,18 +224,23 @@ def _commit(root, target, revision, before, allowed, message):
     return {"commit": commit, "files": sorted(changed)}
 
 
-@_safe
-def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
-    allowed = set(validate_paths(paths))
-    root, target = _source(repo, revision), _plain(target)
-    _linked(root, target, revision)
-    before = _manifest(root, revision)
+def _unstaged(target, revision, before):
     if _manifest(target) != before:
         raise ValueError("worker changed the Git index")
     changed = set(_files(target)) ^ before.keys()
     diff = _git(target, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                 "--name-only", "-z", revision, "--")
     changed.update(name.decode("utf-8") for name in diff.split(b"\0") if name)
+    return changed
+
+
+@_safe
+def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
+    allowed = set(validate_paths(paths))
+    root, target = _source(repo, revision), _plain(target)
+    _linked(root, target, revision)
+    before = _manifest(root, revision)
+    changed = _unstaged(target, revision, before)
     if not changed or not changed <= allowed:
         raise ValueError("empty or out-of-scope worker result")
     payload = b"".join(name.encode("utf-8") + b"\0" for name in sorted(changed))
@@ -239,10 +248,68 @@ def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
     return _commit(root, target, revision, before, changed, "AutShift worker snapshot")
 
 
+def _commit_info(root, commit):
+    """Read the actual object, without history rewriting by shallow boundaries or grafts."""
+    oid = _oid(commit).encode("ascii")
+    raw = _git(root, "cat-file", "--batch", data=oid + b"\n")
+    header, _, body = raw.partition(b"\n")
+    if header.split()[:2] != [oid, b"commit"] or not body.startswith(b"tree "):
+        raise ValueError("expected an existing commit object")
+    fields = body.partition(b"\n\n")[0].split(b"\n")
+    tree = _oid(fields[0][5:].decode("ascii"))
+    return tree, [line[7:] for line in fields if line.startswith(b"parent ")]
+
+
 def _direct_child(root, revision, commit):
-    parents = _git(root, "rev-list", "--parents", "--max-count=1", _oid(commit), "--")
-    if parents.split() != [commit.encode(), revision.encode()]:
+    _, parents = _commit_info(root, commit)
+    if parents != [_oid(revision).encode("ascii")]:
         raise ValueError("candidate must have only the expected base parent")
+
+
+@_safe
+def same_tree(repo: Path, left: str, right: str) -> bool:
+    """Compare two complete commit trees, ignoring messages, timestamps and parents."""
+    root = _plain(repo)
+    return _commit_info(root, left)[0] == _commit_info(root, right)[0]
+
+
+@_safe
+def create_repair(repo: Path, target: Path, revision: str, commit: str, paths: list[str]) -> None:
+    """Materialize a failed snapshot as unstaged edits on a new detached base."""
+    allowed = set(validate_paths(paths))
+    root, target = _source(repo, revision), _plain(target)
+    if (target.is_relative_to(root) or os.path.lexists(target)
+            or any(os.path.lexists(parent / ".git") for parent in target.parents)):
+        raise ValueError("expected a new repair directory outside existing checkouts")
+    _direct_child(root, revision, commit)
+    before, saved = _manifest(root, revision), _manifest(root, commit)
+    changed = _changes(before, saved)
+    if not changed or not changed <= allowed:
+        raise ValueError("empty or out-of-scope repair snapshot")
+
+    # Never copy files from the failed worker. Populate only a new, empty worktree,
+    # without force or deletion. HEAD remains on the original revision throughout.
+    target.mkdir(parents=True, exist_ok=False)
+    _git(root, "worktree", "add", "--quiet", "--detach", "--no-checkout", "--", str(target), revision)
+    _linked(root, target, revision)
+    _check_config(target)
+    if any(entry.name != ".git" for entry in target.iterdir()):
+        raise ValueError("repair directory is no longer empty")
+    _git(target, "read-tree", commit)
+    if _manifest(target) != saved:
+        raise ValueError("repair index differs from the snapshot")
+    _git(target, "checkout-index", "--all")
+    if set(_files(target)) != saved.keys():
+        raise ValueError("repair files differ from the snapshot")
+    _git(target, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--")
+    # read-tree without -u changes only this worktree's index. Additions become
+    # untracked and removed files remain absent for the next snapshot.
+    _linked(root, target, revision)
+    _git(target, "read-tree", revision)
+    if _unstaged(target, revision, before) != changed:
+        raise ValueError("repair did not reproduce the expected unstaged paths")
+    _source(root, revision)
+    _linked(root, target, revision)
 
 
 @_safe

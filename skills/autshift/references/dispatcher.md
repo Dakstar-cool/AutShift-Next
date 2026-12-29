@@ -2,7 +2,7 @@
 
 This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for approved read-only tasks such as code reviews and test design. It runs one turn at a time for a single [ledger](ledger.md). It starts neither a system service nor a login task. It does not control existing desktop chats. For multiple slots, code changes and joint testing, see [parallel edits and integration](parallel.md).
 
-[Adaptive dispatch](adaptive.md) adds live capacity checks, priority overrides, pause and resume. It requires `psutil` and upgrades even a single-slot ledger to schema 3. Default FIFO dispatch works without `psutil`.
+[Adaptive dispatch](adaptive.md) adds live capacity checks, priority overrides, pause and resume. It requires `psutil` and upgrades even a single-slot ledger to schema 3. Default FIFO dispatch works without `psutil`. The [duration forecast](recovery.md#read-a-duration-forecast) uses timing history from adaptive runs.
 
 ## Before the first job
 
@@ -76,7 +76,7 @@ The default turn timeout is 300 seconds. At timeout the client requests interrup
 
 ## Recovery and acceptance
 
-1. Check `status` and the attempt's `result`. For active work, wait or use `interrupt`. Do not use manual ledger commands to race a managed turn. For a blocked head of the queue, inspect `error`, adjust the caps or cancel that item. No automatic retries occur.
+1. Check `status` and the attempt's `result`. For active work, wait or use `interrupt`. Do not use manual ledger commands to race a managed turn. For a blocked head of the queue, inspect `error`, adjust the caps or cancel that item. Read-only reviews never retry automatically. Only `submit-edit` supports [authorized repairs](recovery.md) after a confirmed test failure.
 2. If the service has exited with `starting`, `running` or `uncertain`, check the chat, outstanding processes, artifacts and any side effects. An RPC may have succeeded before its response was lost. Only after confirming the old work has stopped, use `recover --attempt ID --stopped`. Restarting cannot replay that job.
 3. A confirmed `failed` turn drains the queue. An `interrupted` turn allows independent jobs to continue. Reconcile either outcome with `shift.py stop --attempt ID --stopped` once it is safe. Submit a new attempt ID to retry. Check dependencies again before restarting.
 4. A `completed` turn becomes `review`. Verify the candidate with independent evidence through [the handoff contract](handoff.md) and `shift.py accept`. Never execute commands in a response automatically.
