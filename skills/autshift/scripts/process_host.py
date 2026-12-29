@@ -43,34 +43,44 @@ def _affinity(percent):
         return 0
 
 
-def _gated_exec(gate, argv):
+def _gated_exec(gate, membership, notice, argv):
     # This interpreter starts with -I -S, before any project code or site hooks.
     # On a rejected attachment, host crash or timeout the pipe closes without a byte.
+    # A reused PID can never migrate an unrelated process.
+    pid = os.getpid()
+    data = str(pid).encode("ascii")
+    if os.write(membership, data) != len(data):
+        return 125
+    os.close(membership)
+    os.write(notice, _NOTICE.pack(pid, -1))
+    os.close(notice)
     if os.read(gate, 1) != b"G":
         return 125
     os.close(gate)
     os.execv(argv[0], argv)
 
 
-def _supervise(lifetime, notice, cpu_percent, gate, cleanup, argv):
+def _supervise(lifetime, notice, cpu_percent, gate, cleanup, membership, argv):
     # Only the leader of the new private session may signal its own group.
     # Keep it alive after the worker exits, so its PGID cannot be recycled.
     if os.getpid() != os.getsid(0) or os.getpid() != os.getpgrp():
         return 2
     try:
-        count = _affinity(cpu_percent) if gate < 0 else 0
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         if _readable(lifetime, 0):
             return 1
         if gate >= 0:
             bootstrap = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()),
-                         "--enter", str(gate)]
-            worker = subprocess.Popen([*bootstrap, *argv], pass_fds=(gate,), shell=False)
+                         "--enter", str(gate), str(membership), str(notice)]
+            worker = subprocess.Popen([*bootstrap, *argv], pass_fds=(gate, membership, notice), shell=False)
             os.close(gate)
+            os.close(membership)
         else:
+            count = _affinity(cpu_percent)
             worker = subprocess.Popen(argv, close_fds=True, shell=False)
+            os.write(notice, _NOTICE.pack(worker.pid, count))
         for fd in (0, 1, 2):
             os.close(fd)
-        os.write(notice, _NOTICE.pack(worker.pid, count))
         while worker.poll() is None:
             if _readable(lifetime, 0.025):
                 worker.kill()
@@ -104,16 +114,18 @@ class _PosixWorker:
         self._notice = notice
         self.returncode = None
         self.pid, count = _receive(notice, 15, argv)
+        if (quota is not None and count != -1) or self.pid <= 1:
+            raise OSError("worker bootstrap failed")
         self._quota = quota
         self.limits = {
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "cpu_hard_cap": False, "job_memory": False, "kill_on_close": False,
-            "cpu_affinity_count": count or None, "memory_enforced": False,
+            "cpu_affinity_count": count if count > 0 else None, "memory_enforced": False,
             "cleanup": "supervisor_on_pipe_eof", "scope": "original_process_group",
             "process_group": supervisor.pid,
         }
         if quota is not None:
-            quota.attach(self.pid)
+            quota.verify(self.pid)
             self.limits.update(quota.limits, limit_mode="linux_cgroup_v2",
                                scope="cgroup_v2", cleanup="cgroup.kill", swap_max_bytes=0)
             if gate.write(b"G") != 1:
@@ -167,17 +179,19 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False, c
             child.callback(os.close, send)
             host.callback(os.close, read)
             passed = [watch, send]
-            gate_fd = cleanup = -1
+            gate_fd = cleanup = membership = -1
             if cgroup_root is not None:
                 import linux_quota
                 quota = host.enter_context(linux_quota.group(cgroup_root, cpu_percent, memory_mib))
                 cleanup = child.enter_context(quota.open_kill()).fileno()
+                membership = child.enter_context(quota.open_membership()).fileno()
                 gate_fd, release = os.pipe()
                 child.callback(os.close, gate_fd)
                 gate = host.enter_context(os.fdopen(release, "wb", buffering=0))
-                passed.extend((gate_fd, cleanup))
+                passed.extend((gate_fd, cleanup, membership))
             helper = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()),
-                      "--supervise", str(watch), str(send), str(cpu_percent), str(gate_fd), str(cleanup)]
+                      "--supervise", str(watch), str(send), str(cpu_percent), str(gate_fd),
+                      str(cleanup), str(membership)]
             supervisor = subprocess.Popen(
                 [*helper, *argv], cwd=cwd, start_new_session=True, pass_fds=passed,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, shell=False,
@@ -248,8 +262,8 @@ def capture_tail(proc, timeout: float) -> tuple[int, bytes]:
 
 
 if __name__ == "__main__":
-    if os.name == "posix" and len(sys.argv) >= 4 and sys.argv[1] == "--enter":
-        sys.exit(_gated_exec(int(sys.argv[2]), sys.argv[3:]))
-    if os.name == "posix" and len(sys.argv) >= 8 and sys.argv[1] == "--supervise":
-        sys.exit(_supervise(*map(int, sys.argv[2:7]), sys.argv[7:]))
+    if os.name == "posix" and len(sys.argv) >= 6 and sys.argv[1] == "--enter":
+        sys.exit(_gated_exec(*map(int, sys.argv[2:5]), sys.argv[5:]))
+    if os.name == "posix" and len(sys.argv) >= 9 and sys.argv[1] == "--supervise":
+        sys.exit(_supervise(*map(int, sys.argv[2:8]), sys.argv[8:]))
     sys.exit(2)

@@ -113,21 +113,21 @@ class QuotaTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         group.verify(303)
 
-    def test_attach_moves_exactly_one_waiting_child_then_checks_membership_and_limits(self):
-        with self.simulated() as group, patch.object(quota.os, "getpid", return_value=202):
-            for pid in (True, 0, 1, -1, 202):
-                with self.assertRaises(ValueError):
-                    group.attach(pid)
-            group.attach(303)
+    def test_membership_fd_requires_an_empty_group(self):
+        with self.simulated() as group:
+            with group.open_membership() as stream:
+                quota._send(stream, "303")
+            group.verify(303)
             self.assertEqual(self.writes[-1], ("cgroup.procs", "303"))
             with self.assertRaises(OSError):
-                group.attach(404)
+                group.open_membership()
             self.assertEqual(self.controls["cgroup.procs"], "303")
-            self.controls["cgroup.procs"] = ""
-            self.controls["memory.max"] = "max"
-            with self.assertRaises(OSError):
-                group.attach(404)
-            self.assertEqual(self.writes[-1], ("cgroup.procs", "404"))
+
+    def test_never_kill_a_prepopulated_group(self):
+        self.controls["cgroup.procs"] = "303"
+        with self.assertRaises(OSError), self.simulated():
+            self.fail("unexpected member")
+        self.assertEqual(self.writes, [])
 
     def test_absent_peak_counter_is_unknown_and_access_errors_propagate(self):
         with self.simulated() as group:

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import sys
 import tempfile
 from urllib.request import build_opener, ProxyHandler
@@ -41,22 +42,32 @@ def problem():
         "The existing calls are:\n" + "\n".join(lines) +
         "\nExtract a shared function per_slot(total, slots). Both arguments are "
         "positive integers. The result must be an integer rounded down, never exceeding "
-        "the total when multiplied by slots. Return only the one Python expression "
-        "for the function body, using variable names total and slots. No prose or markdown."
+        "the total when multiplied by slots. Use a single built-in integer operator. "
+        "For example, the inputs 41 and 2 give 20, and 5 and 8 give 0. "
+        "Respond with a single line of Python replacing the blank in this function. "
+        "No prose, tests or imports.\n\ndef per_slot(total, slots):\n    return ____"
     )
 
 
 def verify_expression(answer):
     """Match the syntax of the submitted expression without running model output."""
-    require(isinstance(answer, str) and 0 < len(answer) <= 1024)
+    require(isinstance(answer, str) and 0 < len(answer) <= 4096)
     code = answer.strip()
-    if code.startswith("```") and code.endswith("```"):
-        code = code.partition("\n")[2][:-3].strip()
-    code = code.strip("`").strip()
+    if "```" in code:
+        require(code.count("```") == 2)
+        code = code.split("```")[1].strip()
+        if code.partition("\n")[0].lower() in {"py", "python", "python3"}:
+            code = code.partition("\n")[2].strip()
+    elif "`" in code:
+        require(code.count("`") == 2)
+        code = code.split("`")[1].strip()
     if code.startswith("def "):
         tree = ast.parse(code)
         require(len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef))
         function = tree.body[0]
+        signature = ast.parse("def per_slot(total, slots): pass").body[0]
+        require(not function.decorator_list and not function.returns and
+                ast.dump(function.args) == ast.dump(signature.args))
         require(function.name == "per_slot" and len(function.body) == 1
                 and isinstance(function.body[0], ast.Return))
         body = function.body[0].value
@@ -143,7 +154,14 @@ def main():
                 require(any(item["type"] == "agentMessage" and item["text"] == answer["text"]
                             for item in row["items"]))
                 stage = "expression"
-                verify_expression(answer["text"])
+                try:
+                    verify_expression(answer["text"])
+                except (RuntimeError, ValueError, SyntaxError):
+                    # Restrict diagnostics to budget identifiers and Python punctuation.
+                    tokens = re.findall(r"\b(?:return|def|total|slots|int|math|floor|per_slot)\b|[=(),:+*/`%-]",
+                                        answer["text"][:4096])
+                    print(json.dumps({"syntax": tokens[:60], "length": len(answer["text"])}))
+                    raise
                 stage = "shutdown"
                 proc.stdin.close()
                 require(proc.wait(timeout=15) == 0)

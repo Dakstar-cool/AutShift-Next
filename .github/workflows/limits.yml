@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       guest:
-        description: Exercise the Lima guest on an Apple Silicon runner
+        description: Exercise the Lima guest on a Mac
         type: boolean
         default: false
+      guest_host:
+        description: Standard macOS runner to host the temporary Linux VM
+        type: choice
+        options: [macos-26-intel, macos-26, macos-15]
+        default: macos-26-intel
       chats:
         description: Run native Codex with local inference
         type: boolean
@@ -40,7 +45,7 @@ jobs:
       matrix:
         include:
           - {os: macos-26-intel, arch: X64}
-          - {os: macos-15, arch: ARM64}
+          - {os: macos-26, arch: ARM64}
           - {os: ubuntu-24.04-arm, arch: ARM64}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -57,7 +62,7 @@ jobs:
         run: bash tests/ci/local_chat.sh ${{ matrix.arch }}
   guest:
     if: inputs.guest
-    runs-on: macos-15
+    runs-on: ${{ inputs.guest_host }}
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -66,4 +71,7 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
         with:
           enable-cache: false
+      - name: Install pinned Intel QEMU bottle
+        if: runner.arch == 'X64'
+        run: bash tests/ci/intel_qemu.sh
       - run: bash tests/ci/lima_probe.sh

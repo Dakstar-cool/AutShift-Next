@@ -145,15 +145,11 @@ class _Quota:
                 _read(self._fd, key) != value for key, value in self._controls.items()):
             raise OSError("quota control verification failed")
 
-    def attach(self, pid: int) -> None:
-        """Move a waiting child into the leaf. The caller still owns its exec gate."""
-        if type(pid) is not int or pid <= 1 or pid == os.getpid():
-            raise ValueError("invalid gated child ID")
+    def open_membership(self):
+        """Pass only to the bootstrap, which writes its own PID before exec."""
         if _read(self._fd, "cgroup.procs"):
             raise OSError("expected an empty quota leaf")
-        with _writer(self._fd, "cgroup.procs") as stream:
-            _send(stream, str(pid))
-        self.verify(pid)
+        return _writer(self._fd, "cgroup.procs")
 
     def verify(self, pid: int) -> None:
         """Only the gated process may be present before the caller authorizes exec."""
@@ -203,11 +199,10 @@ def group(parent: Path, cpu_percent: int, memory_mib: int):
     cpu = max(1000, cpus * _PERIOD * cpu_percent // 100)
     with _leaf(parent) as (path, fd):
         quota = _Quota(path, fd, cpu, memory_mib * 1024**2)
+        with quota.open_membership():
+            pass
         with quota.open_kill() as cleanup:
             try:
-                with _writer(fd, "cgroup.procs"):
-                    if _read(fd, "cgroup.procs"):
-                        raise OSError("expected an empty quota leaf")
                 for key, value in quota._controls.items():
                     with _writer(fd, key) as stream:
                         _send(stream, value)

@@ -168,8 +168,9 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False):
     need = store.tasks()[task]["resources"]
     if "disk_mib" in need or "vram_mib" in need:
         raise ledger.Conflict("disk or GPU requirements require manual dispatch")
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     if (need.get("memory_mib", 0) > memory_mib
-            or need.get("cpu", 0) * 100 > cpu_percent * (os.cpu_count() or 1)):
+            or need.get("cpu", 0) * 100 > cpu_percent * cpus):
         raise ledger.Conflict("configured caps are below the declared task requirements")
     parent = previous(store, row["resume_from"]) if row["resume_from"] else None
     edit = store.edit(attempt)

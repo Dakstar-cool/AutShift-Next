@@ -49,9 +49,9 @@ class QuotaDispatch(unittest.TestCase):
         self.proc = self.spawn.return_value.__enter__.return_value
         self.proc.wait.return_value = 0
 
-    def initialize(self):
+    def initialize(self, resources=None):
         plan = {"v": 1, "plan": 1, "goal": "api", "tasks": [
-            {"id": "api", "priority": 1, "resources": {}, "required": ["review"], "depends_on": []}]}
+            {"id": "api", "priority": 1, "resources": resources or {}, "required": ["review"], "depends_on": []}]}
         with ledger.session(self.db, initialize=True) as store:
             store.apply(plan)
             queue.setup(store, self.repo)
@@ -148,6 +148,20 @@ class QuotaDispatch(unittest.TestCase):
         for invocation in self.spawn.call_args_list:
             self.assertEqual(invocation.kwargs["cgroup_root"], self.domain)
 
+    def test_declared_cpu_is_checked_against_the_available_cpu_set(self):
+        self.initialize({"cpu": 1})
+        edit = SimpleNamespace(db=self.db, task="api", attempt="edit", plan=1, model=None,
+                               allow_file=["api.py"], test=["tests/test_api.py"])
+        with ledger.session(self.db) as store:
+            edit_jobs.submit(store, edit, "update", "a" * 40)
+            queue.reserve(store, "service")
+            queue.begin(store, "service")
+            with (patch.object(queue.os, "cpu_count", return_value=8),
+                  patch.object(queue.os, "sched_getaffinity", create=True, return_value={1, 3})):
+                with self.assertRaisesRegex(ledger.Conflict, "declared task requirements"):
+                    queue.take(store, "service", 49, 512, 1, True)
+                self.assertEqual(queue.take(store, "service", 50, 512, 1, True)["attempt"], "edit")
+
     def test_interrupted_edit_retry_and_joint_checks_keep_the_delegation(self):
         self.initialize()
         base, snapshot, candidate = "a" * 40, "b" * 40, "c" * 40
@@ -197,11 +211,19 @@ class QuotaDispatch(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_early_exit_is_not_a_membership_confirmation(self):
+        quota, gate = Mock(), Mock()
+        with (patch.object(process_host, "_receive", return_value=(125, 0)),
+              self.assertRaisesRegex(OSError, "bootstrap")):
+            process_host._PosixWorker(Mock(), -1, ["unused"], 25, 128, quota, gate)
+        quota.verify.assert_not_called()
+        gate.write.assert_not_called()
+
     def test_rejected_membership_never_writes_to_the_exec_gate(self):
         quota = linux_quota._Quota(Path.cwd(), -1, 25000, 128 << 20)
         gate = Mock()
         pid = os.getpid() + 1
-        with (patch.object(process_host, "_receive", return_value=(pid, 0)),
+        with (patch.object(process_host, "_receive", return_value=(pid, -1)),
               patch.object(linux_quota, "_read", return_value=""),
               patch.object(linux_quota, "_writer", return_value=BytesIO()),
               patch.object(quota, "verify", side_effect=PermissionError) as verify,
