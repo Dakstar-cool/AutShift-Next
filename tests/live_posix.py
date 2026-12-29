@@ -117,8 +117,12 @@ def brief(cwd):
         "memory reserve for the OS, already assigned tasks and each earlier start. "
         "If needs is empty follow the empty-needs branch even for stale data. "
         "Preserve task, for_goal, decision and reasons on every row. "
-        "No markdown or additional explanation.\n\nInputs:\n" + json.dumps(inputs) +
-        "\n\nplanning.py:\n" + source.decode("utf-8")
+        "No markdown or additional explanation.\n\nplanning.py:\n" + source.decode("utf-8") +
+        "\n\nInputs:\n" + json.dumps(inputs) +
+        "\n\nBefore answering, trace the complete set and the ready set separately in "
+        "topological order. Test each immediate dependency against the computed complete "
+        "set, never directly against states. Only output rows iterated by the final "
+        "ranked loop. Use the same ready set for both fresh and stale. Return JSON only."
     )
     return prompt, expected
 

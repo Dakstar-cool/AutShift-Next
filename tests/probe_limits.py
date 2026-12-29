@@ -13,6 +13,7 @@ import signal
 import sys
 import tempfile
 import time
+import traceback
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autshift/scripts"))
@@ -224,8 +225,11 @@ def main(argv=None):
                 result["hard_limits"] = True
             stage = "restore_affinity"
         result["passed"] = True
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as exc:
         result["failed_stage"] = stage
+        location = traceback.extract_tb(exc.__traceback__)[-1]
+        result.update(error=type(exc).__name__, module=Path(location.filename).name,
+                      line=location.lineno, errno=getattr(exc, "errno", None))
     print(json.dumps(result, sort_keys=True))
     return 0 if result["passed"] else 1
 

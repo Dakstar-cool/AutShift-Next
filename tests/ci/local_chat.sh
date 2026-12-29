@@ -27,13 +27,13 @@ test -x "$ollama"
 inference=$!
 trap 'kill "$inference" 2>/dev/null || true' EXIT
 for n in {1..50}; do
-  if curl -fsS http://127.0.0.1:11434/api/version; then break; fi
+  if curl -fs http://127.0.0.1:11434/api/version; then break; fi
   sleep 1
 done
 kill -0 "$inference"
-"$ollama" pull qwen2.5-coder:1.5b > "$lab/pull.log" 2>&1 || { tail -c 400 "$lab/pull.log"; exit 1; }
+"$ollama" pull qwen3:4b-instruct > "$lab/pull.log" 2>&1 || { tail -c 400 "$lab/pull.log"; exit 1; }
 "$ollama" list
-"$ollama" list | grep -q 'd7372fd82851'
+"$ollama" list | grep -q '0edcdef34593'
 npm install --prefix "$lab/cli" --no-audit --no-fund --ignore-scripts @openai/codex@0.159.3
 codex="$lab/cli/node_modules/.bin/codex"
 "$codex" --version

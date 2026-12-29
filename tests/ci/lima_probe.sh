@@ -97,6 +97,7 @@ COPYFILE_DISABLE=1 tar -cf - tests/probe_limits.py skills/autshift/scripts/proce
 uv run --no-project --python 3.12 python -I -B skills/autshift/scripts/mac_guest.py \
     --limactl "$limactl" --instance "$instance" --guest-probe /opt/autshift/tests/probe_limits.py \
     -- --cgroup-root /sys/fs/cgroup/user.slice/user-1001.slice/autshift-probe.service |
-    jq -ce 'select(.passed == true and .unprivileged == true and .hard_limits == true
-                   and .limit_mode == "linux_cgroup_v2"
-                   and .host_system == "Darwin" and .guest_system == "Linux")'
+    tee "$stage/result.json"
+jq -e '.passed == true and .unprivileged == true and .hard_limits == true
+       and .limit_mode == "linux_cgroup_v2"
+       and .host_system == "Darwin" and .guest_system == "Linux"' "$stage/result.json"

@@ -23,7 +23,7 @@ import dispatcher
 import process_host
 
 
-MODEL = "qwen2.5-coder:1.5b"
+MODEL = "qwen3:4b-instruct"
 PROVIDER = "autshift_local"
 ENDPOINT = "http://127.0.0.1:11434"
 
@@ -151,8 +151,9 @@ def main():
                 require(row["id"] == turn and row["status"] == "completed")
                 require(all(item["type"] in ("reasoning", "userMessage", "agentMessage")
                             for item in row["items"]))
-                require(any(item["type"] == "agentMessage" and item["text"] == answer["text"]
-                            for item in row["items"]))
+                messages = [item["text"] for item in row["items"] if item["type"] == "agentMessage"
+                            and item.get("phase") in (None, "final_answer")]
+                require(messages and messages[-1] == answer["text"] and not row.get("error"))
                 stage = "expression"
                 try:
                     verify_expression(answer["text"])
@@ -160,7 +161,8 @@ def main():
                     # Restrict diagnostics to budget identifiers and Python punctuation.
                     tokens = re.findall(r"\b(?:return|def|total|slots|int|math|floor|per_slot)\b|[=(),:+*/`%-]",
                                         answer["text"][:4096])
-                    print(json.dumps({"syntax": tokens[:60], "length": len(answer["text"])}))
+                    print(json.dumps({"syntax": tokens[:60], "length": len(answer["text"]),
+                                      "message_lengths": list(map(len, messages[:32]))}))
                     raise
                 stage = "shutdown"
                 proc.stdin.close()

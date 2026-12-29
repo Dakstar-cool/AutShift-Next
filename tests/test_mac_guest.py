@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the Lima transport contract without opening a VM or reading credentials."""
 
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import unittest
@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/autshift/scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+    import linux_quota
     import mac_guest
 
 
@@ -120,6 +121,44 @@ class MacGuestTests(unittest.TestCase):
             self.assertEqual(self.invoke([*PROBE, *args]), (2, None))
             self.run_lima.assert_not_called()
 
+    def test_transient_user_service_only_wraps_foreground_execution(self):
+        names = set()
+        for route, args in (
+                (PROBE, []), (DISPATCH, CHECK[:-2]),
+                (DISPATCH, [*DB, "serve", *CWD, "--codex", "/opt/bin/codex"]),
+                (DISPATCH, [*DB, "integrate", "--attempt", "edit", "--branch", "trial"]),
+                (DISPATCH, [*DB, "retry-checks", "--attempt", "edit", "--stopped"])):
+            with self.subTest(args=args):
+                result = self.invoke(["--systemd-user", *route, *args], response({**LIMITS, "passed": True}))
+                self.assertEqual(result[0], 0)
+                self.assertIs(result[1]["hard_limits"], True)
+                command = self.run_lima.call_args.args[0]
+                self.assertEqual(command[7:13], ["/usr/bin/systemd-run", "--user", "--quiet",
+                                                 "--collect", "--wait", "--pipe"])
+                for option in ("--property=Delegate=yes", "--property=DelegateSubgroup=manager",
+                               "--expand-environment=no", "--working-directory=/"):
+                    self.assertIn(option, command)
+                unit, = [arg[7:] for arg in command if arg.startswith("--unit=")]
+                self.assertRegex(unit, r"^autshift-[0-9a-f]{32}\.service$")
+                self.assertNotIn(unit, names)
+                names.add(unit)
+                self.assertNotIn("--cgroup-root", command)
+                index = command.index("-c")
+                self.assertEqual(command[index - 4:index], ["--", "/usr/bin/python3", "-I", "-B"])
+                self.assertEqual(command[index + 1:], [mac_guest._SYSTEMD_BOOTSTRAP, unit, route[-2], *args])
+                self.assertNotIn(CWD[1], mac_guest._SYSTEMD_BOOTSTRAP)
+        # A failed systemd job must never be resubmitted outside the service.
+        self.assertEqual(self.invoke(["--systemd-user", *PROBE], response(b"", 5)), (5, None))
+        self.assertEqual(self.run_lima.call_count, 2)
+
+    def test_no_user_service_for_start_control_commands_or_explicit_quota_paths(self):
+        for args in (PROBE[:-1], [*PROBE, *QUOTA], [*DISPATCH, *CHECK], [*DISPATCH, *DB, "status"],
+                     [*DISPATCH, *DB, "start", *CWD, "--codex", "/opt/bin/codex"],
+                     [*DISPATCH, *CHECK[:-2], "--portable"], [*DISPATCH, *CHECK[:-2], "--systemd-user"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke(["--systemd-user", *args]), (2, None))
+                self.run_lima.assert_not_called()
+
     def test_invalid_or_ambiguous_routes_never_contact_lima(self):
         for args in [
                 [*DISPATCH[:-1], *CHECK], [*DISPATCH, "status"], [*DISPATCH, *DB, *CHECK],
@@ -166,6 +205,77 @@ class MacGuestTests(unittest.TestCase):
                      b'{"hard_limits":false,"hard_limits":true,"limit_mode":"linux_cgroup_v2"}'):
             with self.subTest(body=body):
                 self.assertEqual(self.invoke([*DISPATCH, *CHECK], response(body)), (4, None))
+
+
+class UserServiceBootstrap(unittest.TestCase):
+    """Run only the fixed bootstrap with simulated procfs, cgroup2 and execv."""
+
+    def setUp(self):
+        self.unit = "autshift-" + "a" * 32 + ".service"
+        self.path = "/user.slice/user-501.slice/user@501.service/app.slice/" + self.unit
+        self.root = PurePosixPath("/sys/fs/cgroup" + self.path)
+        self.membership = "0::" + self.path + "/manager\n"
+        self.controls = {(1, "cgroup.procs"): "", (2, "cgroup.procs"): str(os.getpid()),
+                         (1, "cgroup.controllers"): "pids memory cpu", (1, "cgroup.type"): "domain",
+                         (1, "cgroup.subtree_control"): "cpu memory"}
+        self.payload = BytesIO()
+        self.enterContext(patch.object(sys, "path", sys.path.copy()))
+        self.enterContext(patch.object(linux_quota, "_directory", side_effect=lambda path:
+                                       nullcontext({self.root: 1, self.root / "manager": 2}[path])))
+        self.mount = self.enterContext(patch.object(linux_quota, "_mount_id", return_value=b"71"))
+        self.verify_mount = self.enterContext(patch.object(linux_quota, "_check_mount"))
+        self.enterContext(patch.object(linux_quota, "_read", side_effect=lambda fd, name: self.controls[fd, name]))
+        self.write = self.enterContext(patch.object(linux_quota, "_writer", return_value=nullcontext(self.payload)))
+        self.launch = self.enterContext(patch.object(os, "execv"))
+
+    def simulate(self, route=DISPATCH, args=CHECK[:-2]):
+        script = route[-2]
+        with (patch.object(sys, "argv", ["-c", self.unit, script, *args]),
+              patch.object(Path, "resolve", return_value=PurePosixPath(script)),
+              patch.object(Path, "read_text", return_value=self.membership)):
+            exec(mac_guest._SYSTEMD_BOOTSTRAP, {})
+
+    def test_enables_only_required_controllers_in_own_unit_then_executes(self):
+        for route, args in ((DISPATCH, CHECK[:-2]), (PROBE, [])):
+            with self.subTest(script=route[-2]):
+                self.simulate(route, args)
+                self.verify_mount.assert_called_once_with(b"71")
+                self.write.assert_called_once_with(1, "cgroup.subtree_control")
+                self.assertEqual(self.payload.getvalue(), b"+cpu +memory")
+                self.launch.assert_called_once_with("/usr/bin/python3", [
+                    "/usr/bin/python3", "-I", "-B", route[-2], *args, "--cgroup-root", str(self.root)])
+                self.launch.reset_mock()
+                self.write.reset_mock()
+                self.verify_mount.reset_mock()
+                self.payload.seek(0)
+                self.payload.truncate()
+
+    def rejected(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.simulate()
+        self.assertEqual(stopped.exception.code, 4)
+        self.launch.assert_not_called()
+
+    def test_wrong_unit_missing_delegation_or_wrong_membership_prevent_writes(self):
+        for value in ("1:cpu:/old", "0::/\n", self.membership.replace(self.unit, "other.service"),
+                      "0::/../" + self.unit + "/manager", self.membership * 2, "0::" + self.path):
+            with self.subTest(membership=value), patch.object(self, "membership", value):
+                self.rejected()
+        for fd, name, invalid in ((1, "cgroup.procs", "999"), (2, "cgroup.procs", ""),
+                                  (1, "cgroup.type", "threaded"), (1, "cgroup.controllers", "memory"),
+                                  (1, "cgroup.controllers", "cpu")):
+            with self.subTest(name=name), patch.dict(self.controls, {(fd, name): invalid}):
+                self.rejected()
+        self.mount.side_effect = [b"71", b"72"]
+        self.rejected()
+        self.write.assert_not_called()
+
+    def test_denied_write_or_incomplete_readback_never_launches_the_dispatcher(self):
+        self.write.side_effect = PermissionError()
+        self.rejected()
+        self.write.side_effect = None
+        self.controls[1, "cgroup.subtree_control"] = "memory"
+        self.rejected()
 
 
 if __name__ == "__main__":

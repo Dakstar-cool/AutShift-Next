@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
+import uuid
 
 
 _PYTHON = ["/usr/bin/python3", "-I", "-B"]
@@ -19,6 +20,44 @@ _PREFLIGHT = b"""import sys
 if sys.platform != "linux" or sys.version_info < (3, 12):
     sys.exit(4)
 print("autshift-linux")
+"""
+# Fixed guest code. All paths and action arguments travel separately in argv.
+# DelegateSubgroup keeps the service root empty for cgroup v2 domain controllers.
+_SYSTEMD_BOOTSTRAP = """import os
+from pathlib import Path, PurePosixPath
+import sys
+
+try:
+    unit, script, *args = sys.argv[1:]
+    location = Path(script).resolve(strict=True)
+    scripts = (location.parent if location.name == "dispatcher.py"
+               else location.parents[1] / "skills/autshift/scripts")
+    sys.path.insert(0, str(scripts))
+    import linux_quota as quota
+
+    lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+    relative, = [line[3:] for line in lines if line.startswith("0::")]
+    group = PurePosixPath(relative)
+    if (group.anchor != "/" or ".." in group.parts or str(group) != relative
+            or group.parts[-2:] != (unit, "manager")):
+        sys.exit(4)
+    root = PurePosixPath("/sys/fs/cgroup", *group.parts[1:-1])
+    with quota._directory(root) as fd, quota._directory(root / "manager") as manager:
+        mount = quota._mount_id(fd)
+        quota._check_mount(mount)
+        if (quota._mount_id(manager) != mount
+                or quota._read(manager, "cgroup.procs").split() != [str(os.getpid())]
+                or quota._read(fd, "cgroup.type") != "domain"
+                or quota._read(fd, "cgroup.procs")
+                or not {"cpu", "memory"} <= set(quota._read(fd, "cgroup.controllers").split())):
+            sys.exit(4)
+        with quota._writer(fd, "cgroup.subtree_control") as stream:
+            quota._send(stream, "+cpu +memory")
+        quota._check_parent(fd)
+    python = "/usr/bin/python3"
+    os.execv(python, [python, "-I", "-B", script, *args, "--cgroup-root", str(root)])
+except (ImportError, OSError, RuntimeError, ValueError):
+    sys.exit(4)
 """
 _LIMITS = {"--cpu-percent", "--memory-mib", "--timeout"}
 _TESTS = {"--test", "--check"}
@@ -61,8 +100,12 @@ def _absolute(value, name=None):
     return value
 
 
-def _validate(args, probe):
+def _validate(args, probe, systemd_user):
     if probe:
+        if systemd_user and not args:
+            return True
+        if systemd_user:
+            raise ValueError("the systemd user probe takes no arguments after --")
         if len(args) != 2 or args[0] != "--cgroup-root":
             raise ValueError("probe requires only --cgroup-root PATH")
         _absolute(args[1])
@@ -76,6 +119,10 @@ def _validate(args, probe):
     if action not in _ACTIONS:
         raise ValueError("unknown dispatcher action")
     required, optional = _ACTIONS[action]
+    if systemd_user:
+        if action not in ("check", "serve", "integrate", "retry-checks"):
+            raise ValueError("--systemd-user requires a foreground execution action")
+        required = required - {"--cgroup-root"}
     repeatable = _TESTS | ({"--attempt"} if action == "integrate" else {"--allow-file"})
     seen = set()
     options = iter(args[1:])
@@ -94,19 +141,25 @@ def _validate(args, probe):
         raise ValueError("execution requires --cgroup-root PATH")
     if not required <= seen or (action in ("check", "submit-edit") and not seen & _TESTS):
         raise ValueError("missing required dispatcher option")
-    return "--cgroup-root" in required
+    return systemd_user or "--cgroup-root" in required
 
 
 def _command(argv):
     parser = _Parser(description=__doc__, allow_abbrev=False,
-                     epilog="After -- supply guest dispatcher arguments or --cgroup-root PATH for the probe.")
+                     epilog="After -- supply dispatcher arguments or --cgroup-root PATH for the probe. "
+                            "Omit --cgroup-root with --systemd-user. Keep the -- separator.")
     parser.add_argument("--limactl", required=True, help="absolute path to the trusted Mac limactl")
     parser.add_argument("--instance", required=True, help="running local Linux instance")
+    parser.add_argument("--systemd-user", action="store_true",
+                        help="use a transient user service for check, serve, integrate, retry-checks "
+                             "or probe in a systemd 254+ guest with CPU and memory delegation")
     program = parser.add_mutually_exclusive_group(required=True)
     program.add_argument("--guest-dispatcher", help="absolute Linux path to dispatcher.py")
     program.add_argument("--guest-probe", help="absolute Linux path to tests/probe_limits.py")
     split = argv.index("--") if "--" in argv else len(argv)
     host = parser.parse_args(argv[:split])
+    if split == len(argv):
+        raise ValueError("missing -- separator")
     keys = [arg.partition("=")[0] for arg in argv[:split] if arg.startswith("--")]
     if len(keys) != len(set(keys)):
         raise ValueError("duplicate wrapper option")
@@ -122,10 +175,20 @@ def _command(argv):
     script = (_absolute(host.guest_probe, "probe_limits.py") if probe
               else _absolute(host.guest_dispatcher, "dispatcher.py"))
     args = argv[split + 1:]
-    enforce = _validate(args, probe)
+    enforce = _validate(args, probe, host.systemd_user)
     # Lima shell quotes each argument itself. Never join or pre-quote them.
-    prefix = [lima, "shell", "--tty=false", "--workdir", "/", host.instance, "--", *_PYTHON]
-    return prefix, [script, *args], enforce, probe
+    prefix = [lima, "shell", "--tty=false", "--workdir", "/", host.instance, "--"]
+    command = [*_PYTHON, script, *args]
+    if host.systemd_user:
+        unit = "autshift-" + uuid.uuid4().hex + ".service"
+        command = [
+            "/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe",
+            "--property=Delegate=yes", "--property=DelegateSubgroup=manager",
+            "--expand-environment=no", "--no-ask-password", "--working-directory=/",
+            "--unit=" + unit, "--description=AutShift guest worker", "--",
+            *_PYTHON, "-c", _SYSTEMD_BOOTSTRAP, unit, script, *args,
+        ]
+    return prefix, command, enforce, probe
 
 
 def _unique(pairs):
@@ -141,7 +204,7 @@ def main(argv=None):
         env = {key: os.environ[key] for key in ("HOME", "LIMA_HOME") if key in os.environ}
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         transport = dict(env=env, shell=False, close_fds=True, capture_output=True, cwd="/")
-        check = subprocess.run([*prefix, "-"], input=_PREFLIGHT, timeout=30, **transport)
+        check = subprocess.run([*prefix, *_PYTHON, "-"], input=_PREFLIGHT, timeout=30, **transport)
         if check.returncode or check.stdout.strip() != b"autshift-linux":
             print("Check the running Lima guest and Linux /usr/bin/python3 >= 3.12.", file=sys.stderr)
             return check.returncode or 4
