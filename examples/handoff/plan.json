@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "task": "AP-03",
+  "plan": 4,
+  "attempt": "a7",
+  "epoch": 2,
+  "required": ["api", "android"]
+}

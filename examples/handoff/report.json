@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "task": "AP-03",
+  "plan": 4,
+  "attempt": "a7",
+  "epoch": 2,
+  "candidate": "build-114",
+  "checks": [
+    {"criterion": "api", "evidence": "ci-311"},
+    {"criterion": "android", "evidence": "ci-312"}
+  ]
+}

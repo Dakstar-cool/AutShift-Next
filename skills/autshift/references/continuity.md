@@ -32,6 +32,8 @@ For shared resources, record the measurement time, limiting factor, active and q
 
 For each check, record the command or run link, revision, environment, and outcome. Track separately whether a patch is ready, whether it has been integrated, and whether the integrated version has passed verification.
 
+When using the [handoff checker](handoff.md), keep the approved assignment and trusted evidence outside the worker's write scope. Record the candidate ID and the unresolved criteria. After a change of owner, attempt, plan or build, check the current inputs again before accepting any prior result.
+
 ## Schedule follow-ups
 
 1. Check the user's local date, time, time zone, and available scheduling tools. Follow their rules for long runs. Distinguish a one-time report, a follow-up to check a job, and a recurring run. Schedule only what the user requested or the applicable instructions require.

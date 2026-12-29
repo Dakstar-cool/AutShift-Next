@@ -116,6 +116,8 @@ On resume, check the latest request, time, limits, active workers, processes, an
 
 ## Verify and hand off
 
+When an approved assignment, a worker report, an independently observed candidate ID and trusted verification records are available, use the [read-only handoff check](references/handoff.md). Apply its result only to the listed criteria and the exact candidate. Keep missing or conflicting evidence open. If the inputs or Python are unavailable, record a manual review and any uncertainty. Never treat a worker's report as its own evidence.
+
 1. Check conformance to the original task and review implementation quality separately. Look for regressions, error handling gaps, and unrelated changes. Get independent review of risky integration points when possible. Fix confirmed issues within scope.
 2. Integrate eligible changes into the authorized target. Test how they work together on the final version under project rules. Reproduce defects before and after the fix. For performance claims, compare measurements under equivalent conditions. Keep the acceptance criteria intact.
 3. Tie verification to the actual revision or file state, including uncommitted changes. Recheck affected scenarios after changes. If integration was unavailable, identify what was verified separately. List skipped checks and checks that never ran.

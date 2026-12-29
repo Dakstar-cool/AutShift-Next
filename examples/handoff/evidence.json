@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "records": [
+    {
+      "id": "ci-311",
+      "task": "AP-03",
+      "plan": 4,
+      "attempt": "a7",
+      "epoch": 2,
+      "candidate": "build-114",
+      "criterion": "api",
+      "outcome": "passed"
+    },
+    {
+      "id": "ci-312",
+      "task": "AP-03",
+      "plan": 4,
+      "attempt": "a7",
+      "epoch": 2,
+      "candidate": "build-114",
+      "criterion": "android",
+      "outcome": "passed"
+    }
+  ]
+}
