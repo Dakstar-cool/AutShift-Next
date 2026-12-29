@@ -80,7 +80,7 @@ def local_thread(client, cwd):
             and result["approvalPolicy"] == "never" and codex_api._permitted(result["sandbox"], cwd, False)
             and os.path.samefile(thread["cwd"], cwd) and os.path.samefile(result["cwd"], cwd))
     key = codex_api._id(thread["id"])
-    client._dirs[key] = cwd.stat()
+    client._dirs[key] = cwd
     return key
 
 
@@ -129,7 +129,9 @@ def main():
                 thread = local_thread(client, cwd)
                 stage = "turn"
                 turn = client.start(thread, prompt)
+                stage = "completion"
                 answer = client.wait(thread, turn, 220)
+                stage = "status"
                 require(answer["status"] == "completed")
                 stage = "history"
                 history = client.read(thread)
@@ -156,7 +158,10 @@ def main():
                           "history_matches": True, "budget_expression_verified": True}))
         return 0
     except Exception as exc:
-        print(json.dumps({"passed": False, "stage": stage, "error": type(exc).__name__}))
+        import traceback
+        location = traceback.extract_tb(exc.__traceback__)[-1]
+        print(json.dumps({"passed": False, "stage": stage, "error": type(exc).__name__,
+                          "module": Path(location.filename).name, "line": location.lineno}))
         return 1
 
 
