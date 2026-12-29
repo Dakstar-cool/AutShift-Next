@@ -4,9 +4,10 @@ Use this workflow for an approved code change in a trusted, clean local Git chec
 
 ## Decide whether to run
 
-- Use a dedicated checkout, local storage, Python 3.12+, Git, trusted Codex and ChatGPT sign-in. These PowerShell examples use Windows. For Linux and macOS see [portable mode](portable.md). Make sure the account permits the number of concurrent turns. The normal account allowance applies.
+- Use a dedicated checkout, local storage, Python 3.12+, Git and a trusted Codex installation. Workers require the normal ChatGPT sign-in where Codex runs. Check that the account permits the number of concurrent turns. The normal account allowance applies.
+- These PowerShell examples use Windows Job Objects. On Linux choose `--cgroup-root PATH` for hard quotas. On native macOS and Linux, `--portable` requires explicit acceptance of execution without hard CPU and memory limits. For hard limits from macOS, use [mac_guest.py](../scripts/mac_guest.py) to run the queue inside an existing trusted Lima Linux VM. Use the same guest, guest-local paths and guest ChatGPT sign-in throughout. See [process limits and guest setup](limits.md).
 - Review each brief and file list. The edit worker requests workspace write access in its own directory, disables sandbox network access and declines approval requests. The file list controls which changes the coordinator can snapshot. It does **not** prevent the worker from changing another file inside that worktree.
-- Approve test execution explicitly. The coordinator runs the selected builds and tests, including any approved changes to them and the code they import, with **your local user privileges**. The Windows job restricts CPU, committed memory and lifetime. It does not sandbox files, network access or credentials. Use only trusted code and a suitable isolated account or machine. Git worktrees share repository metadata. Keep other writers away.
+- Approve test execution explicitly. The coordinator runs the selected builds and tests, including any approved changes to them and the code they import, with **your local user privileges**. Resource limits do not sandbox files, network access or credentials. Use only trusted code and a suitable isolated account or machine. Git worktrees share repository metadata. Keep other writers away.
 - Keep the skill installation, private database, brief files and evidence outside the target checkout. Use a short path with space for one checkout per attempt and one per integration. Do not copy a live ledger or use directory links. Stop an older dispatcher and back up the idle database. The first `submit-edit`, `--allow-edits` or `--jobs` above 1 upgrades the ledger to schema 3. Read-only single-slot use still works with schema 2.
 - Use ordinary files. The Git adapter rejects symlinks, submodules, custom merge drivers, configured content filters, hidden index entries and unsafe paths. The snapshot also rejects extra untracked files, even ignored ones. Keep build artifacts outside the checkout.
 - Review-only work still uses `submit`. To run several independent reviews use `--jobs 2` without `--allow-edits`. An editing chat cannot be resumed or attached as a read-only worker. A new edit requires its own attempt and worktree.
@@ -31,7 +32,11 @@ uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt p1
 uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt m1
 ~~~
 
-`start` launches Python directly in the background. `serve` runs in the current console. The default is one slot. Choose 1–8 slots. CPU and memory are totals divided equally among all configured slots, rounded down, even when some slots are idle. Here each slot receives 20% CPU and 1024 MiB. A slot runs its Codex process tree and then its test processes under the same Windows caps. The dispatcher and its Git bookkeeping run outside those jobs. A slot remains occupied through testing. The turn and the test batch each have their own timeout.
+`start` launches Python directly in the background. `serve` runs in the current console. The default is one slot. Choose 1–8 slots. CPU and memory are totals divided equally among all configured slots, rounded down, even when some slots are idle. Here each slot receives 20% CPU and 1024 MiB. A slot runs its Codex process tree and then its test processes under the same per-slot budget. The dispatcher and its Git bookkeeping run outside these controls. A slot remains occupied through testing. The turn and the test batch each have their own timeout.
+
+On Linux, add `--cgroup-root "$domain"` to `start` or `serve`, where `domain` is the absolute path to the delegated cgroup v2 domain. Percentages use CPUs allowed by the dispatcher's affinity mask. With four CPUs available, each 20% slot gets up to 0.8 CPU of aggregate time. A short-lived Python process tests actual placement at the per-slot budget before queue reservation. Each subsequent App Server or check command gets a fresh leaf with verified membership and controls. Setup failure blocks that launch. The dispatcher never falls back to `--portable`.
+
+Inspect `limit_mode` and `hard_limits` on startup and `limits` on each attempt. In portable mode, budgets still affect admission. Linux attempts to restrict CPU affinity. Cleanup targets the original POSIX process group and may miss detached descendants.
 
 A successful turn is only the first step. AutShift verifies the worktree identity, detached HEAD, index and actual changes. The worker must leave unstaged, nonempty changes. A validated snapshot is committed locally and recorded before the coordinator runs the tests. Each profile must include a passing case. Failing, empty, missing or entirely skipped files stop promotion. The dispatcher drains on a failed check. Existing active peers may finish.
 
@@ -45,6 +50,8 @@ uv run --offline --python 3.12 python -I -B $worker --db $db integration --branc
 git -C $repo diff HEAD autshift/qa
 ~~~
 
+Select the execution mode again for `integrate`. For hard limits on Linux or inside the Lima guest, supply `--cgroup-root "$domain"`. For approved portable execution on Linux or native macOS, supply `--portable`. Integration has its own CPU, memory and timeout settings. The read-only `integration` command needs no limit flags.
+
 Omit the extra `--test` if no additional contract suite is needed. The mandatory test lists are always combined and deduplicated. Use 1–16 distinct current, passed attempts with one clean base. A branch suffix may contain 1–64 ASCII letters, digits, underscores or hyphens.
 
 The coordinator applies each snapshot in argument order in a fresh [Git worktree](https://git-scm.com/docs/git-worktree) using [cherry-pick without committing](https://git-scm.com/docs/git-cherry-pick). It commits the combined tree once, runs the test union, rechecks the candidate and then verifies the source HEAD and creates the missing branch in one local [ref transaction](https://git-scm.com/docs/git-update-ref). A conflict, dirty checkout or failing test prevents promotion. The command never updates an existing branch, pushes or switches your checkout. Inspect the receipt. An unsuccessful integration returns exit code 1.
@@ -56,10 +63,12 @@ Use `shift.py accept` with independent evidence for the tested integration commi
 | Observation | Action |
 |---|---|
 | An active turn needs steering or cancellation | Use `steer` or `interrupt` with the exact attempt. After the turn ends, local tests run until completion or timeout. |
-| The dispatcher stopped while `edit.stage` was `checking` and a snapshot exists | Confirm old processes stopped. Run `retry-checks --attempt p1 --stopped`. The saved commit and source must still match. Only tests are repeated. |
+| The dispatcher stopped while `edit.stage` was `checking` and a snapshot exists | Confirm old processes stopped. Run `retry-checks --attempt p1 --stopped` with the platform's execution option. The saved commit and source must still match. Only tests are repeated. |
 | Other interrupted dispatch with uncertain effects | Inspect the worktree and chat. Once confirmed stopped, use `recover --attempt p1 --stopped` for each unresolved job. Start a fresh attempt if needed. |
 | A finished edit failed a check | Inspect the retained worktree and failure reason. Confirm the old writer stopped, use `shift.py stop --attempt p1 --stopped` and submit a new attempt. |
 | `pending_integrations` remains after a crash | When the service lock is free, run `recover-integration --branch qa`. It checks the intended commit against the actual ref. It never writes the ref again. |
 | Integration failed | Inspect the isolated candidate, reconcile any conflicts, fix the affected attempts and rerun with a fresh branch name. Existing worktrees and failed receipts remain available. |
+
+`retry-checks` reuses the saved per-slot CPU and memory budgets. A snapshot from a Linux cgroup requires `--cgroup-root PATH` and a fresh placement check. Retrying it with `--portable` is rejected.
 
 Keep snapshots and logs until reviewed. After preserving required changes, inspect `git worktree list` and use `git worktree remove` on individual clean, retired worktrees. Never force-remove unfinished work.

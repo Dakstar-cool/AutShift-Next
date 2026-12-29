@@ -9,7 +9,7 @@ AutShift coordinates development in Codex from a plan you approve. It assigns in
 
 This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) preserves the original Git history. Its local coordinator keeps assignments in SQLite and checks evidence against a specific build. On Windows, Linux and macOS, independent Codex chats can edit separate Git worktrees, run their assigned tests and contribute to a locally tested integration branch.
 
-[Local workflow](#run-a-local-shift) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
+[Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
 
 ## Install with one command
 
@@ -103,23 +103,36 @@ Use [check profiles](skills/autshift/references/portable.md) for Python (unittes
 uv run --python 3.12 python -I -B skills/autshift/scripts/dispatcher.py check --cwd . --check unittest:tests/test_verify.py
 ~~~
 
-On Linux and macOS append `--portable`. This explicitly accepts execution without hard CPU and memory quotas. A supervisor cleans up the original process group. Linux also attempts CPU affinity. Windows uses verified Job Objects. See the [CI runs](https://github.com/Dakstar-cool/AutShift-Next/actions/workflows/portable.yml) for platform results.
+Choose the [process limits](skills/autshift/references/limits.md) for each `check`, `start`, `serve`, `integrate` or `retry-checks` command.
+
+| Execution host | How to run | CPU and memory |
+|---|---|---|
+| Windows | No additional flag | A verified Job Object enforces both limits |
+| Linux | `--cgroup-root PATH` with an existing delegated cgroup v2 domain | Hard limits across each process tree. CPU percentages use the CPUs allowed by the dispatcher's affinity mask |
+| Mac with a Linux guest | Use [mac_guest.py](skills/autshift/scripts/mac_guest.py) with a running Lima VM and `--systemd-user` or a guest `--cgroup-root PATH` | Linux enforces both limits inside the guest. The Mac host and hypervisor remain outside those quotas |
+| Native macOS or Linux | Explicit `--portable` | No hard CPU or memory quota. Cleanup covers the original process group. Linux also attempts CPU affinity |
+
+With `--cgroup-root`, a short-lived process verifies that the dispatcher can place a worker under the requested controls. The launcher checks each actual worker before allowing it to run. Failure blocks the launch without switching to portable mode. Inspect `limit_mode` and `hard_limits` in the JSON output.
 
 ## Parallel development
 
 Follow the [PowerShell walkthrough](skills/autshift/references/parallel.md) to queue approved edits with exact file lists and required `--check` profiles. Use `--allow-edits --jobs 2` for two workers. The dispatcher divides the CPU and memory budgets across the configured slots, checks the changes and runs tests in each worker's worktree. The `integrate` command retests the combined result before creating a new local `autshift/` branch. Your checkout stays on its original commit.
 
-**Use trusted code.** Local tests run with your account permissions. Only Windows enforces both caps. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits or parallel slots, which upgrade it to schema 3.
+**Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits or parallel slots, which upgrade it to schema 3.
 
-In the [live trial](docs/parallel.ru.md), two chats overlapped for about 59 seconds. They fixed JSON number overflow and inconsistent GPU readings. All 37 checks passed on the [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.
+The [live trial](docs/parallel.ru.md) follows two chats fixing JSON number overflow and inconsistent GPU readings through to a [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [Windows reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.
 
 ## Run background reviews
 
 Use the [read-only workflow](skills/autshift/references/dispatcher.md) to submit a review. By default one slot processes turns through the native Codex App Server. You can steer an active turn, interrupt it or continue the latest completed review chat. A lost connection requires reconciliation before a retry. Completed answers still need independent review.
 
-The default total budget is 25% CPU and 2048 MiB of committed memory. Jobs use the signed-in ChatGPT account. A single-slot review queue uses schema 2 or later. Scheduling and timed reports remain separate.
+The default total budget is 25% CPU and 2048 MiB of memory. Worker turns require the normal ChatGPT sign-in in Codex on the execution host. For Lima, keep the login, checkout, tools and ledger in the same Linux guest. A single-slot review queue uses schema 2 or later. Scheduling and timed reports remain separate.
 
-The [opt-in live test](tests/live_dispatch.py) sends two source reviews to Codex and interrupts a follow-up. The regular unit suite runs offline. See [measurements and results in Russian](docs/dispatcher.ru.md).
+The opt-in [Windows review](tests/live_dispatch.py) sends two source reviews to Codex and interrupts a follow-up. The [Linux and macOS review](tests/live_posix.py) compares a Codex analysis of the scheduler against locally computed decisions. Both use a signed-in ChatGPT account. See the [Windows walkthrough in Russian](docs/dispatcher.ru.md).
+
+## What CI checks
+
+[Portable checks](.github/workflows/portable.yml) exercise fixtures, Git integration and the dispatcher across Windows, Linux and macOS. A separate [manually triggered workflow](.github/workflows/limits.yml) probes Linux throttling, aggregate memory pressure and cleanup. Optional jobs exercise the Lima guest or run a native Codex App Server turn with a local model. The latter uses a temporary profile without ChatGPT credentials. The [validation guide](skills/autshift/references/limits.md) explains the scope of each check.
 
 ## Verify a handoff
 

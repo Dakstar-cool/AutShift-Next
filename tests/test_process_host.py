@@ -70,6 +70,22 @@ sys.exit(17)
             self.assertEqual(len(tail), 256 * 1024)
             self.assertEqual(tail, b"A" * (256 * 1024 - 512) + b"B" * 511 + b"\xff")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX signal disposition")
+    def test_inherited_ignored_sigchld_does_not_mask_failure(self):
+        helper = """
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import process_host
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+with process_host.limited_process([sys.executable, "-I", "-B", "-c", "raise SystemExit(43)"],
+                                  Path.cwd(), 25, 128) as proc:
+    proc.stdin.close()
+    sys.exit(proc.wait(timeout=10))
+"""
+        child = subprocess.run(command(helper, str(SCRIPTS)), cwd=self.cwd, timeout=20)
+        self.assertEqual(child.returncode, 43)
+
     def test_deadline_interrupts_a_silent_process(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             with host.limited_process(command("import time; time.sleep(20)"), self.cwd, 25, 128) as proc:

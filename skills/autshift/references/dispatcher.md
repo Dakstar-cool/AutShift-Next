@@ -4,7 +4,9 @@ This guide covers the default [dispatcher](../scripts/dispatcher.py) mode for ap
 
 ## Before the first job
 
-- Use Python 3.12+ with SQLite and a trusted Codex CLI with App Server support. This example uses Windows 10+ and native `codex.exe`. For Linux and macOS, review [the portable mode and limits](portable.md) first. Tested with Codex CLI 0.147.0. Use a signed-in ChatGPT account with available capacity. The adapter rejects API-key authentication and other providers. Turns use the account's normal allowance.
+- Use Python 3.12+ with SQLite and a trusted Codex CLI with App Server support. The PowerShell example uses Windows 10+ and native `codex.exe`. On Linux and macOS, provide the absolute path to the installed executable `codex` or `codex.js` outside the checkout.
+- Every managed Codex turn requires the normal ChatGPT sign-in on the machine running App Server, including a Linux guest. The dispatcher checks the account and requires the OpenAI provider. It rejects API-key authentication and other providers. Turns use the account's normal allowance. Standalone [build and test checks](portable.md) run locally without a chat.
+- Choose [resource limits](limits.md) before starting the queue. Windows uses Job Objects. Linux accepts `--cgroup-root PATH` for hard quotas. On Linux and native macOS, `--portable` explicitly allows execution without hard CPU and memory limits.
 - Use one private local directory for the ledger, lock file and prompts. Keep it outside an isolated, trusted checkout. Protect both directories, the Codex profile and the skill installation from other writers. Do not copy a running database, rename its lock file or use a network, synchronized or shared path. Use the same checkout path for the life of the queue.
 - Review the instructions and configuration in the profile and checkout. Codex may send context to its provider and keep thread history. Read-only mode still allows reading local data and running permitted commands. Keep sensitive files out of reach. Never queue secrets. An answer is untrusted text.
 - The first `submit`, `start` or `serve` opts this ledger into SQLite schema 2. Make a backup of an idle ledger before upgrading. Existing plans, attempts and events stay intact. Old clients reject the new schema. The plan and evidence formats stay at v1.
@@ -38,7 +40,19 @@ uv run --offline --python 3.12 python -I -B $worker --db $db status
 uv run --offline --python 3.12 python -I -B $worker --db $db result --attempt a1
 ~~~
 
-Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW`. POSIX uses a new session. The launcher rejects paths containing percent signs. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+Use `serve` in place of `start` for a foreground run. Background mode starts Python directly with fixed arguments and disconnected standard streams. Windows uses `CREATE_NO_WINDOW` and rejects paths containing percent signs. POSIX uses a new session. A successful `start` confirms startup only. Read `status` and `result` for completion. If the idle timer has expired, start the queue again.
+
+## Linux and macOS
+
+Use the same queue commands with paths local to the execution host. In this Linux example, `db`, `checkout`, `codex` and `domain` are absolute paths to the initialized ledger, trusted checkout, Codex executable and delegated cgroup v2 domain. The domain must have no direct member processes and must already delegate CPU and memory to its children.
+
+~~~sh
+worker="$PWD/skills/autshift/scripts/dispatcher.py"
+python3 -I -B "$worker" --db "$db" start --cwd "$checkout" --codex "$codex" --cgroup-root "$domain" --cpu-percent 25 --memory-mib 2048
+python3 -I -B "$worker" --db "$db" status
+~~~
+
+For `start` and `serve`, Linux requires either `--cgroup-root PATH` or `--portable`. Native macOS requires `--portable`. The selection applies to the lifetime of that dispatcher. Submit and inspect tasks without either option. To run with hard quotas from macOS, use [mac_guest.py](../scripts/mac_guest.py) with an existing trusted Lima Linux VM. Keep the queue, checkout, tools, ChatGPT sign-in and delegated domain in that guest. Follow the [guest setup and verification guide](limits.md). If a connection drops, inspect the guest queue before retrying.
 
 ## Operating the queue
 
@@ -56,7 +70,7 @@ Run `dispatcher.py --db PATH COMMAND` through the same interpreter. Each submiss
 | `result --attempt a1` | Read the stored answer, model, applied limits, delivery and thread/turn IDs. The queue retains answers and identifiers locally. |
 | `recover --attempt a1 --stopped` | After confirming shutdown and reconciling external effects, release an unresolved job under the exclusive lock. This does not signal a process. |
 
-The default turn timeout is 300 seconds. At timeout the client requests interruption and allows up to five more seconds for confirmation. Startup, RPC handshakes and cleanup take additional time. The dispatcher exits after 60 idle seconds by default. Exit codes are 0 for a successful command, 2 for invalid input, 3 for conflicts and 4 for storage or runtime errors. Always inspect the recorded turn state.
+The default turn timeout is 300 seconds. At timeout the client requests interruption and allows up to five more seconds for confirmation. Startup, RPC handshakes and cleanup take additional time. The dispatcher exits after 60 idle seconds by default. Exit codes are 0 for a successful command, 1 for unsuccessful checks or integration, 2 for invalid input, 3 for conflicts and 4 for storage or runtime errors. Always inspect the recorded turn state.
 
 ## Recovery and acceptance
 
@@ -71,6 +85,12 @@ The worker talks to [Codex App Server](https://learn.chatgpt.com/docs/app-server
 
 The [Windows Job Object](../scripts/winjob.py) covers each new App Server process and descendants in that job. The child is created suspended with the job attached. The launcher verifies membership and both limits before resuming the thread. Closing the private job terminates its remaining processes. External services, remote inference, the dispatcher itself, unrelated processes, GPU and disk use are outside the cap.
 
-On Windows, `--cpu-percent` is a hard cap of 1–100 percent of available processor capacity, relative to any enclosing job. `--memory-mib` limits aggregate committed memory. Neither reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured caps. Tasks with disk or GPU requirements need manual dispatch. The queue stops on unsupported controls instead of launching without limits.
+On Windows, `--cpu-percent` is a hard cap of 1–100 percent of available processor capacity, relative to any enclosing job. `--memory-mib` limits aggregate committed memory.
+
+On Linux with `--cgroup-root`, a short-lived Python process tests actual placement before queue reservation. Each new worker starts behind a gate. The [process host](../scripts/process_host.py) moves it to a new leaf, verifies membership and reads back the CPU, memory, swap and group OOM controls before allowing execution. A failure stops that launch without switching to portable mode. CPU percentages use the CPUs allowed by the dispatcher's affinity mask. For example, 25% of four available CPUs allows one CPU's worth of aggregate time. The leaf limits aggregate memory, disables swap and uses `cgroup.kill` for cleanup. Descendants that create another session remain covered while they stay in the leaf.
+
+With `--portable`, the supervisor cleans up the original process group. A descendant that changes groups can survive. Linux attempts to restrict CPU affinity. Neither platform enforces hard CPU time or memory limits in this mode. Check the command's `limit_mode` and `hard_limits` and the attempt's `limits` before relying on a particular policy.
+
+No mode reserves capacity. Before submitting, use the [resource guide](resources.md) to check actual headroom. The dispatcher compares declared CPU and memory needs to the configured budgets. Tasks with disk or GPU requirements need manual dispatch.
 
 See Microsoft's [process creation attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [CPU rate control](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_cpu_rate_control_information) and [job memory limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information).
