@@ -80,10 +80,17 @@ def nvidia_snapshot():
             stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
             text=True, encoding="utf-8", errors="replace",
         )
-        return [
-            {"busy_percent": int(busy), "free_mib": int(free), "total_mib": int(total)}
-            for busy, free, total in csv.reader(result.stdout.splitlines())
-        ] or None
+        readings = []
+        for busy, free, total in csv.reader(result.stdout.splitlines()):
+            reading = {"busy_percent": int(busy), "free_mib": int(free), "total_mib": int(total)}
+            if not 0 <= reading["busy_percent"] <= 100:
+                return None
+            if reading["total_mib"] <= 0:
+                return None
+            if not 0 <= reading["free_mib"] <= reading["total_mib"]:
+                return None
+            readings.append(reading)
+        return readings or None
     except (OSError, subprocess.SubprocessError, ValueError, csv.Error):
         return None
 

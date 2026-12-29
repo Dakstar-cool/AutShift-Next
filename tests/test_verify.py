@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -151,3 +152,20 @@ class VerifyTests(unittest.TestCase):
                 docs = documents()
                 docs["plan"] = text
                 self.assert_verdict(docs)
+
+    def test_read_json_rejects_overflow_and_preserves_finite_numbers(self):
+        module = runpy.run_path(str(SCRIPT))
+        read_json = module["read_json"]
+        invalid_input = module["InvalidInput"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "value.json"
+            for raw in ("1e9999", "-1e9999", '{"outer": [0, {"value": 1e9999}]}'):
+                with self.subTest(raw=raw):
+                    path.write_text(raw, encoding="utf-8")
+                    with self.assertRaises(invalid_input) as raised:
+                        read_json(path, "value")
+                    self.assertEqual(str(raised.exception), "non-finite JSON number")
+
+            path.write_text('{"float": 1.25, "integer": 7, "negative": -2}', encoding="utf-8")
+            self.assertEqual(read_json(path, "value"),
+                             {"float": 1.25, "integer": 7, "negative": -2})

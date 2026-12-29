@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -31,6 +32,13 @@ def _invalid_constant(_):
     raise InvalidInput("nonstandard JSON number")
 
 
+def _parse_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise InvalidInput("non-finite JSON number")
+    return number
+
+
 def read_json(path, label):
     try:
         if not path.is_file():
@@ -40,7 +48,7 @@ def read_json(path, label):
         if len(raw) > MAX_BYTES:
             raise InvalidInput(f"{label} exceeds 1 MiB")
         return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object,
-                          parse_constant=_invalid_constant)
+                          parse_constant=_invalid_constant, parse_float=_parse_float)
     except InvalidInput:
         raise
     except OSError:

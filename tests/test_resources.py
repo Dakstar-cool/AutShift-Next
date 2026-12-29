@@ -53,6 +53,45 @@ class ResourceTests(unittest.TestCase):
             {"busy_percent": 92, "free_mib": 0, "total_mib": 2048},
         ])
 
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("subprocess.run")
+    def test_gpu_invalid_busy_percent_is_unknown(self, run, _):
+        for output in ("-1, 0, 1024\n", "101, 0, 1024\n"):
+            with self.subTest(output=output):
+                run.return_value.stdout = output
+                self.assertIsNone(probe["nvidia_snapshot"]())
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("subprocess.run")
+    def test_gpu_invalid_total_memory_is_unknown(self, run, _):
+        for output in ("50, 0, 0\n", "50, 0, -1\n"):
+            with self.subTest(output=output):
+                run.return_value.stdout = output
+                self.assertIsNone(probe["nvidia_snapshot"]())
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("subprocess.run")
+    def test_gpu_invalid_free_memory_is_unknown(self, run, _):
+        for output in ("50, -1, 1024\n", "50, 1025, 1024\n"):
+            with self.subTest(output=output):
+                run.return_value.stdout = output
+                self.assertIsNone(probe["nvidia_snapshot"]())
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("subprocess.run")
+    def test_gpu_mixed_valid_and_invalid_rows_are_unknown(self, run, _):
+        run.return_value.stdout = "50, 0, 1024\n50, 1025, 1024\n"
+        self.assertIsNone(probe["nvidia_snapshot"]())
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("subprocess.run")
+    def test_gpu_valid_boundary_readings(self, run, _):
+        run.return_value.stdout = "0, 0, 1\n100, 1, 1\n"
+        self.assertEqual(probe["nvidia_snapshot"](), [
+            {"busy_percent": 0, "free_mib": 0, "total_mib": 1},
+            {"busy_percent": 100, "free_mib": 1, "total_mib": 1},
+        ])
+
     @patch("subprocess.run")
     def test_unavailable_gpu_is_unknown(self, run):
         with patch.object(Path, "is_file", return_value=False):
