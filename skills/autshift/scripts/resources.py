@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Read a local capacity snapshot. Run with python -I -B from the project."""
 
 import argparse
