@@ -127,6 +127,7 @@ def main():
                 'cli_auth_credentials_store = "file"\n'
                 f'[model_providers.{PROVIDER}]\nname = "Local CI"\n'
                 f'base_url = "{ENDPOINT}/v1"\nwire_api = "responses"\n'
+                'stream_idle_timeout_ms = 480000\n'
                 'requires_openai_auth = false\nsupports_websockets = false\n',
                 encoding="utf-8")
             argv = dispatcher.server_args(args.codex)
@@ -141,8 +142,13 @@ def main():
                 stage = "turn"
                 turn = client.start(thread, prompt)
                 stage = "completion"
-                answer = client.wait(thread, turn, 220)
+                # Hosted Intel Macs run inference on CPU and can take several
+                # minutes to process the initial Codex context. The Linux unit
+                # has a shorter RuntimeMaxSec budget.
+                answer = client.wait(thread, turn, 450 if sys.platform == "darwin" else 220)
                 stage = "status"
+                if answer["status"] in ("failed", "interrupted"):
+                    stage = "turn_" + answer["status"]
                 require(answer["status"] == "completed")
                 stage = "history"
                 history = client.read(thread)
