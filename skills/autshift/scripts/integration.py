@@ -31,6 +31,9 @@ def _reserve(args, repo, revision):
     commits, tests = [], []
     target = args.db.parent / ("as-i-" + uuid.uuid4().hex)
     with ledger.session(args.db) as store:
+        if getattr(args, "cycle", False) and (
+                queue.service(store)["shutdown"] or queue.outstanding(store)):
+            raise ledger.Conflict("cycle stopped before integration")
         if queue.pending_integrations(store):
             raise ledger.Conflict("recover the interrupted integration first")
         if store.db.execute("SELECT 1 FROM integrations WHERE branch=?", (args.branch,)).fetchone():
@@ -91,7 +94,8 @@ def _reconcile(db, repo, branch, failure="interrupted"):
         return _finish(store, branch, error)
 
 
-def _integrate(args, repo):
+def integrate_locked(args, repo):
+    """Build and publish while the calling coordinator holds the service lock."""
     revision = worktrees.base(repo)
     target, commits, tests = _reserve(args, repo, revision)
     branch = args.branch
@@ -129,4 +133,4 @@ def run(args):
     with queue.exclusive(args.db):
         if args.action == "recover-integration":
             return _reconcile(args.db, repo, args.branch)
-        return _integrate(args, repo)
+        return integrate_locked(args, repo)

@@ -27,6 +27,55 @@ import worker_reuse
 import worktrees
 
 
+def portable(cmd):
+    mode = cmd.add_mutually_exclusive_group()
+    mode.add_argument("--portable", action="store_true",
+                      help="accept POSIX process groups without hard CPU or memory limits")
+    mode.add_argument("--cgroup-root", type=Path,
+                      help="Linux only: absolute, delegated cgroup v2 domain with CPU and memory")
+
+
+def limits(cmd):
+    portable(cmd)
+    cmd.add_argument("--cpu-percent", type=int, default=25, help="total CPU budget across slots")
+    cmd.add_argument("--memory-mib", type=int, default=2048, help="total memory budget across slots")
+    cmd.add_argument("--timeout", type=int, default=300, help="seconds per turn or test batch")
+
+
+def checks(cmd, *, required=True):
+    cmd.add_argument("--check", "--test", dest="test", metavar="SPEC", action="append",
+                     required=required, default=[],
+                     help="repeat for trusted checks such as tests/test_case.py, pytest:tests/foo.py, "
+                          "node:tests/order.test.mjs, gradle:test, ctest, go or cargo")
+
+
+def task_options(cmd):
+    cmd.add_argument("--task", required=True)
+    cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
+    cmd.add_argument("--context-file", action="append", metavar="PATH", help="attach approved UTF-8 source")
+    cmd.add_argument("--context-lines", action="append", metavar="PATH:START-END",
+                     help="select exact lines, 1-based inclusive, repeatable")
+    cmd.add_argument("--context-symbol", action="append", metavar="PATH:SYMBOL",
+                     help="select a Python definition, repeatable")
+
+
+def edit_options(edit):
+    edit.add_argument("--compact", action="store_true", help="shorten the standard edit instructions")
+    edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
+    checks(edit)
+    edit.add_argument("--phase", choices=("development", "repair"), default="development",
+                      help="duration history for this edit, independent of automatic repair permission")
+
+
+def with_context(args, prompt):
+    selections = {kind: getattr(args, "context_" + option, None)
+                  for kind, option in (("files", "file"), ("lines", "lines"), ("symbols", "symbol"))}
+    if not any(selections.values()):
+        return prompt, None
+    import brief_context
+    return brief_context.prepare(args.cwd, prompt, **selections)
+
+
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--db", type=Path, help="trusted local shift.py ledger, required except for check")
@@ -42,25 +91,6 @@ def cli():
             cmd.add_argument("--prompt-file", type=Path, required=True, help="UTF-8, max 64 KiB")
         return cmd
 
-    def portable(cmd):
-        mode = cmd.add_mutually_exclusive_group()
-        mode.add_argument("--portable", action="store_true",
-                          help="accept POSIX process groups without hard CPU or memory limits")
-        mode.add_argument("--cgroup-root", type=Path,
-                          help="Linux only: absolute, delegated cgroup v2 domain with CPU and memory")
-
-    def limits(cmd):
-        portable(cmd)
-        cmd.add_argument("--cpu-percent", type=int, default=25, help="total CPU budget across slots")
-        cmd.add_argument("--memory-mib", type=int, default=2048, help="total memory budget across slots")
-        cmd.add_argument("--timeout", type=int, default=300, help="seconds per turn or test batch")
-
-    def checks(cmd, *, required=True):
-        cmd.add_argument("--check", "--test", dest="test", metavar="SPEC", action="append",
-                         required=required, default=[],
-                         help="repeat for trusted checks such as tests/test_case.py, pytest:tests/foo.py, "
-                              "node:tests/order.test.mjs, gradle:test, ctest, go or cargo")
-
     check = command("check", "Run trusted checks as this user without opening a ledger", cwd=True)
     checks(check)
     limits(check)
@@ -69,20 +99,10 @@ def cli():
                    attempt=True, prompt=True, cwd=True)
     for cmd in (submit, edit):
         cmd.add_argument("--plan", type=int, required=True)
-        cmd.add_argument("--task", required=True)
-        cmd.add_argument("--model", help="visible Codex model, otherwise use the catalog default")
-        cmd.add_argument("--context-file", action="append", metavar="PATH", help="attach approved UTF-8 source")
-        cmd.add_argument("--context-lines", action="append", metavar="PATH:START-END",
-                         help="select exact lines, 1-based inclusive, repeatable")
-        cmd.add_argument("--context-symbol", action="append", metavar="PATH:SYMBOL",
-                         help="select a Python definition, repeatable")
-    edit.add_argument("--compact", action="store_true", help="shorten the standard edit instructions")
+        task_options(cmd)
     submit.add_argument("--candidate", help="confirmed build for prerequisites")
     submit.add_argument("--resume-from", help="last completed attempt in an owned chat")
-    edit.add_argument("--allow-file", action="append", required=True, help="exact editable path, repeatable")
-    checks(edit)
-    edit.add_argument("--phase", choices=("development", "repair"), default="development",
-                      help="duration history for this edit, independent of automatic repair permission")
+    edit_options(edit)
     edit.add_argument("--max-repairs", type=int, choices=range(4), default=0,
                       help="additional fresh edit attempts after test_failed (default 0)")
     edit.add_argument("--repair-file", type=Path,
@@ -331,6 +351,8 @@ def execute(args, work):
                          result.get("error"))
             if outcome:
                 edit_jobs.record(store, attempt, outcome)
+            if result.get("timed_out") and getattr(args, "cycle", False):
+                store.db.execute("UPDATE dispatcher SET shutdown=1,error='turn_timeout'")
             # A late steer may have arrived while the client released the chat.
             retire = reusable and queue.job(store, attempt)["delivery"] is not None
         if retire:
@@ -434,32 +456,39 @@ def _dispatch(args, token, single):
 
 
 def serve(args):
+    with queue.exclusive(args.db):
+        return serve_locked(args)
+
+
+def serve_locked(args):
+    """Run under the service lock, including when a single coordinator owns the cycle."""
     args = copy(args)
     token = args.token or uuid.uuid4().hex
-    with queue.exclusive(args.db):
+    with ledger.session(args.db) as store:
+        prepare_queue(store, args)
+        if not args.token:
+            queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
+        queue.begin(store, token)
+        args._decision = routing.choose(store, args)
+        single = None
+        if args._decision["route"] == "direct":
+            single = queue.take(store, token, args.cpu_percent, args.memory_mib,
+                                allow_edits=getattr(args, "allow_edits", False), **quota_options(args))
+            if not isinstance(single, dict):
+                raise ledger.Conflict("task no longer ready for direct execution")
+            if getattr(args, "cycle", False) and (single["attempt"] != args.attempt or not single["edit"]):
+                raise ledger.Conflict("cycle assignment changed before launch")
+    reason = "error"
+    try:
+        reason = _dispatch(args, token, single)
+    except ledger.Conflict as exc:
         with ledger.session(args.db) as store:
-            prepare_queue(store, args)
-            if not args.token:
-                queue.reserve(store, token, adaptive=getattr(args, "adaptive", False))
-            queue.begin(store, token)
-            args._decision = routing.choose(store, args)
-            single = None
-            if args._decision["route"] == "direct":
-                single = queue.take(store, token, args.cpu_percent, args.memory_mib,
-                                    allow_edits=getattr(args, "allow_edits", False), **quota_options(args))
-                if not isinstance(single, dict):
-                    raise ledger.Conflict("task no longer ready for direct execution")
-        reason = "error"
-        try:
-            reason = _dispatch(args, token, single)
-        except ledger.Conflict as exc:
-            with ledger.session(args.db) as store:
-                store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
-            raise
-        finally:
-            with ledger.session(args.db) as store:
-                store.db.execute("UPDATE dispatcher SET pid=NULL WHERE token=?", (token,))
-                store.log("dispatcher_exit", reason=reason)
+            store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
+        raise
+    finally:
+        with ledger.session(args.db) as store:
+            store.db.execute("UPDATE dispatcher SET pid=NULL WHERE token=?", (token,))
+            store.log("dispatcher_exit", reason=reason)
     response = {"state": "stopped"}
     if getattr(args, "drain", False):
         response["exit_reason"] = reason
@@ -565,15 +594,11 @@ def run(args):
                 raise ValueError("--repair-file requires --max-repairs 1..3")
             args.repair_brief = prompt_file(args.repair_file)
         revision = worktrees.base(args.cwd)
-    context = None
     if action in ("submit", "submit-edit"):
-        selections = {kind: getattr(args, "context_" + option, None)
-                      for kind, option in (("files", "file"), ("lines", "lines"), ("symbols", "symbol"))}
-        if any(selections.values()):
-            import brief_context
-            if action == "submit-edit" and not getattr(args, "repair_file", None):
-                args.repair_brief = prompt  # Old excerpts may contradict a newer repair snapshot.
-            prompt, context = brief_context.prepare(args.cwd, prompt, **selections)
+        original = prompt
+        prompt, context = with_context(args, prompt)
+        if context and action == "submit-edit" and not getattr(args, "repair_file", None):
+            args.repair_brief = original  # Old excerpts may contradict a newer repair snapshot.
     with ledger.session(args.db, readonly=action == "result") as store:
         if action in ("submit", "submit-edit"):
             queue.setup(store, args.cwd)

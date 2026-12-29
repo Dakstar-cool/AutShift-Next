@@ -11,6 +11,15 @@ import verify
 
 
 WORKTREE_DRIVERS = r"^(filter\..*\.(smudge|clean|process)|merge\..*\.driver)$"
+_EDIT_CONFIG = WORKTREE_DRIVERS + r"|^core\.(repositoryformatversion|worktree)$"
+_ROOT_KEYS = {b"core.repositoryformatversion", b"core.worktree"}
+_OID = rb"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+# Accept only an entire clean porcelain v2 response. In particular a path that
+# looks like a header is still part of a separate, non-header status record.
+_CLEAN_STATUS = re.compile(
+    rb"# branch\.oid (" + _OID + rb")\0# branch\.head [^\x00-\x20\x7f]+\0"
+    rb"(?:# branch\.upstream [^\x00-\x20\x7f]+\0"
+    rb"(?:# branch\.ab (?:\+[0-9]+ -[0-9]+|\+\? -\?)\0)?)?")
 
 
 def read_turn(path: Path, *, thread: str, turn: str) -> str:
@@ -62,7 +71,8 @@ def git_candidate(path: Path, *, for_edit=False) -> str:
     def run(*args, missing_ok=False):
         try:
             proc = subprocess.run([*base, *args], env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=15, shell=False)
+                                  capture_output=True, timeout=15, shell=False,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             raise ValueError("Git inspection unavailable or timed out") from None
         if proc.stderr or (proc.returncode and not (missing_ok and proc.returncode == 1)):
@@ -73,22 +83,49 @@ def git_candidate(path: Path, *, for_edit=False) -> str:
         output = run("rev-parse", *options, "--verify", "HEAD^{commit}").splitlines()
         if options and (not output or output.pop(0)):
             raise ValueError("expected a Git checkout root")
-        if len(output) != 1 or not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", output[0]):
+        if "--show-toplevel" in options:
+            if not output or Path(os.fsdecode(output.pop(0))) != root:
+                raise ValueError("Git selected another working directory")
+        if len(output) != 1 or not re.fullmatch(_OID, output[0]):
             raise ValueError("invalid Git commit identifier")
         return output[0].decode("ascii")
 
-    # The first rev-parse also checks that Git selected the checkout root.
-    # Inspect the index and status between two independent HEAD observations.
-    before = head("--show-prefix")
-    drivers = WORKTREE_DRIVERS if for_edit else r"^filter\..*\.(clean|process)$"
-    if run("config", "--name-only", "--get-regexp", drivers, missing_ok=True):
-        raise ValueError("external Git filters or merge drivers are unsupported" if for_edit
-                         else "Git clean filters are unsupported")
+    status = ("-z", "--untracked-files=all", "--ignore-submodules=none")
+    if for_edit:
+        # Never let a broken .git fall through to a containing repository. A
+        # path-list separator in the ceiling needs an explicit root check.
+        ceiling = str(root.parent)
+        if os.pathsep not in ceiling:
+            env["GIT_CEILING_DIRECTORIES"] = ceiling
+        keys = run("config", "--null", "--name-only", "--get-regexp", _EDIT_CONFIG, missing_ok=True)
+        if keys and (not keys.endswith(b"\0") or not set(keys[:-1].split(b"\0")) <= _ROOT_KEYS):
+            raise ValueError("external Git filters or merge drivers are unsupported")
+        # A normal local config identifies both a main checkout and a linked
+        # worktree. Check an unusual or redirected root before touching files.
+        prior = None
+        if keys != b"core.repositoryformatversion\0" or os.pathsep in ceiling:
+            prior = head("--show-prefix", "--show-toplevel")
+        clean = _CLEAN_STATUS.fullmatch(run("status", "--porcelain=v2", "--branch",
+                                            "--no-ahead-behind", "--no-show-stash", *status))
+        if not clean:
+            raise ValueError("Git checkout is not clean or has no confirmed HEAD")
+        before = clean[1].decode("ascii")
+        if prior is not None and prior != before:
+            raise ValueError("Git HEAD changed during inspection")
+    else:
+        before = head("--show-prefix")
+        if run("config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$", missing_ok=True):
+            raise ValueError("Git clean filters are unsupported")
     tracked = run("ls-files", "--cached", "-v", "-z")
-    if any(entry[:1] == b"S" or entry[:1].islower() for entry in tracked.split(b"\0")):
+    entries = tracked.split(b"\0")
+    # With --cached -v an ordinary visible stage-zero entry starts with H.
+    # Reject S, lowercase tags, unmerged paths and malformed output.
+    if entries.pop() or any(not entry.startswith(b"H ") or len(entry) < 3 for entry in entries):
         raise ValueError("Git index hides tracked paths")
-    if run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+    if not for_edit and run("status", "--porcelain=v1", *status):
         raise ValueError("Git checkout is not clean")
-    if head() != before:
+    # Keep a separate commit-type and checkout-root check after the index read.
+    after = head("--show-prefix") if for_edit else head()
+    if after != before:
         raise ValueError("Git HEAD changed during inspection")
     return before

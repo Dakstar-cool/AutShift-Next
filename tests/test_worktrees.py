@@ -62,6 +62,7 @@ class WorktreeTests(unittest.TestCase):
              "-c", "user.email=tests@example.invalid", *args],
             cwd=cwd or self.repo, env=self.env, check=True, timeout=30,
             stdin=subprocess.DEVNULL, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return result.stdout.strip().decode("utf-8")
 
@@ -151,6 +152,32 @@ class WorktreeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wt.create(self.repo, self.candidate, self.rev)
         self.assertFalse(self.candidate.exists())
+
+    def test_linked_source_uses_git_for_the_shared_directory(self):
+        wt.create(self.repo, self.worker, self.rev)
+        with patch.object(wt, "_git", wraps=wt._git) as calls:
+            wt.create(self.worker, self.candidate, self.rev)
+        self.assertIn((wt._plain(self.worker), "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                      [call.args for call in calls.call_args_list])
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.candidate), self.rev)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.worker), "")
+
+    def test_primary_checkout_validates_both_pointers_without_a_second_git_process(self):
+        wt.create(self.repo, self.worker, self.rev)
+        root = wt._plain(self.repo)
+        with patch.object(wt, "_git", wraps=wt._git) as calls:
+            wt._linked(root, self.worker, self.rev)
+        self.assertEqual(calls.call_count, 1)
+        self.assertIn("--absolute-git-dir", calls.call_args.args)
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.worker))
+        back = admin / "gitdir"
+        original = back.read_bytes()
+        try:
+            back.write_bytes(str(self.repo / ".git").encode("utf-8"))
+            with self.assertRaisesRegex(ValueError, "back-pointer"):
+                wt._linked(root, self.worker, self.rev)
+        finally:
+            back.write_bytes(original)
 
     def test_reject_empty_untracked_ignored_and_staged_changes(self):
         wt.create(self.repo, self.worker, self.rev)

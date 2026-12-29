@@ -62,7 +62,8 @@ def _git(directory, *args, data=b"", missing=False):
     cmd = [os.path.abspath(git), "-C", str(directory), "-c", "core.hooksPath=" + os.devnull,
            "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
            "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false", "-c", "submodule.recurse=false"]
-    result = subprocess.run([*cmd, *args], input=data, capture_output=True, env=env, timeout=60)
+    result = subprocess.run([*cmd, *args], input=data, capture_output=True, env=env, timeout=60,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if missing and result.returncode == 1 and not result.stderr:
         return None
     if result.returncode:
@@ -137,8 +138,13 @@ def _linked(root, target, revision):
     if not link.startswith("gitdir: "):
         raise ValueError("invalid worktree metadata")
     admin = _plain(target / link[8:])
-    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n")
-    common_dir = _plain(common.decode("utf-8"))
+    # For a normal main checkout the directory itself is the common directory.
+    # Ask Git for linked sources and layouts which explicitly redirect it.
+    # Recompute on each observation, never trust an earlier checkout identity.
+    common_dir = _plain(root / ".git")
+    if not common_dir.is_dir() or os.path.lexists(common_dir / "commondir"):
+        common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n")
+        common_dir = _plain(common.decode("utf-8"))
     if admin.parent != common_dir / "worktrees":
         raise ValueError("worktree belongs to another repository")
     back = _plain(admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
@@ -146,10 +152,10 @@ def _linked(root, target, revision):
         raise ValueError("worktree back-pointer mismatch")
     # --symbolic-full-name prints HEAD itself only in the detached case.
     actual = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir",
-                  "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD"
+                  "--absolute-git-dir", "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD"
                   ).decode("utf-8").splitlines()
-    if (len(actual) != 4 or _plain(actual[0]) != common_dir
-            or _plain(actual[1]) != target or actual[2:] != [revision, "HEAD"]):
+    if (len(actual) != 5 or _plain(actual[0]) != common_dir or _plain(actual[1]) != admin
+            or _plain(actual[2]) != target or actual[3:] != [revision, "HEAD"]):
         raise ValueError("expected the original detached worktree and revision")
 
 
@@ -339,20 +345,33 @@ def verify_saved(repo: Path, target: Path, revision: str, commit: str) -> None:
 
 @_safe
 def integrate(repo: Path, target: Path, revision: str, commits: list[str]) -> str:
-    if not isinstance(commits, list) or not commits or len({_oid(c) for c in commits}) != len(commits):
+    if not isinstance(commits, list) or not commits:
+        raise ValueError("expected distinct worker commits")
+    ordered = tuple(_oid(c) for c in commits)
+    if len(set(ordered)) != len(ordered):
         raise ValueError("expected distinct worker commits")
     root, target = _source(repo, revision), _plain(target)
     before, allowed = _manifest(root, revision), set()
-    _direct_children(root, revision, commits)
-    for commit in commits:
+    _direct_children(root, revision, ordered)
+    for commit in ordered:
         changed = _changes(before, _manifest(root, commit))
         allowed.update(validate_paths(sorted(changed)))
     # Revalidate the live checkout immediately before worktree creation. Only
     # the manifest of the exact source object can be reused across Git calls.
     _source(root, revision)
+    message = "AutShift integrated candidate"
+    if len(ordered) == 1:
+        # A direct child's validated tree is already the complete result. Check
+        # it out under the integration commit so checks still run in a new tree.
+        if target.is_relative_to(root) or os.path.lexists(target):
+            raise ValueError("expected a new worktree outside the source checkout")
+        candidate = _id_at(root, "commit-tree", ordered[0] + "^{tree}", "-p", revision, "-m", message)
+        _checkout(root, _plain(target), candidate)
+        _source(root, revision)
+        return candidate
     _checkout(root, _plain(target), revision)
-    _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", "--no-walk=unsorted", *commits)
-    return _commit(root, target, revision, before, allowed, "AutShift integrated candidate")["commit"]
+    _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", "--no-walk=unsorted", *ordered)
+    return _commit(root, target, revision, before, allowed, message)["commit"]
 
 
 def _ref(branch):

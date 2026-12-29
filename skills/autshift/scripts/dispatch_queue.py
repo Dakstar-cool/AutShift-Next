@@ -160,6 +160,14 @@ def begin(store, token):
     store.log("dispatcher_start", pid=os.getpid())
 
 
+def check_budget(need, cpu_percent, memory_mib):
+    """Apply the same admission rule before initialization and again before dispatch."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    if (need.get("memory_mib", 0) > memory_mib
+            or need.get("cpu", 0) * 100 > cpu_percent * cpus):
+        raise ledger.Conflict("configured caps are below the declared task requirements")
+
+
 def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
          adaptive=None, readings=None, cgroup_root=None):
     info = service(store)
@@ -214,10 +222,7 @@ def take(store, token, cpu_percent, memory_mib, jobs=1, allow_edits=False, *,
     need = store.tasks()[task]["resources"]
     if adaptive is None and ("disk_mib" in need or "vram_mib" in need):
         raise ledger.Conflict("disk or GPU requirements require manual dispatch")
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    if (need.get("memory_mib", 0) > memory_mib
-            or need.get("cpu", 0) * 100 > cpu_percent * cpus):
-        raise ledger.Conflict("configured caps are below the declared task requirements")
+    check_budget(need, cpu_percent, memory_mib)
     parent = previous(store, row["resume_from"]) if row["resume_from"] else None
     edit = store.edit(attempt)
     if edit:

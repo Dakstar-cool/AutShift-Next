@@ -2,7 +2,7 @@
 
 The [dispatcher](dispatcher.md) defaults to `--execution orchestrated`, starts a separate App Server for each worker and appends no source files to a brief. Execution mode and process reuse are launch options. Source selection belongs to each submission.
 
-Use the PowerShell examples on Windows after [setting up the queue](dispatcher.md). Set `$python` to an absolute Python 3.12+ executable path, `$worker` to the installed `scripts/dispatcher.py`, `$db` to the private ledger, `$repo` to the trusted checkout and `$codex` to the trusted executable. Replace the task names, attempt IDs and file paths with your own. Keep brief files outside the checkout. Follow [platform limits](limits.md) for execution on other systems.
+These PowerShell examples target Windows. [Set up the queue](dispatcher.md) for dispatcher commands. The single edit cycle creates its own ledger. Set `$python` to an absolute Python 3.12+ executable path, `$worker` to the installed `scripts/dispatcher.py`, `$db` to the private ledger, `$repo` to the trusted checkout and `$codex` to the trusted executable. Replace the task names, attempt IDs and file paths with your own. Keep brief files outside the checkout. Follow [platform limits](limits.md) for execution on other systems.
 
 ## Run one independent task
 
@@ -25,6 +25,44 @@ Both `serve` and `start` accept `--execution`.
 The synchronous path requires `--drain --jobs 1` with FIFO and exactly one ready, independent task in a fresh chat. It supports a review or an approved edit. Dependencies, resumed chats, pauses and automatic repair series require regular dispatch. For priority overrides, separate check budgets, saved checks, disk or GPU requirements, select [adaptive dispatch](adaptive.md). Routing never enables `--adaptive` for you.
 
 The same ledger, resource limits, worker restrictions and verification rules apply. Edits still need `--allow-edits`, a clean Git base, a validated snapshot and the approved checks. Review and [integration](parallel.md) remain separate.
+
+## Run one approved edit in one command
+
+Use [edit_cycle.py](../scripts/edit_cycle.py) when the user approves one isolated edit, the exact checks and creation of a new local branch. Work from a clean, trusted Git checkout with the usual Codex ChatGPT sign-in. Tests run with your account permissions. If you need manual review before integration, use [separate steps](parallel.md).
+
+Set `$newDb` to an unused filename in an existing private directory outside the checkout. Skip `shift.py init`. Set `$planFile` to the approved plan JSON and `$editBrief` to the UTF-8 brief. Select one task without dependencies or disk or GPU requirements. Supply the branch suffix only. This example creates `autshift/parser-check` on success.
+
+~~~powershell
+$cycle = Join-Path (Split-Path -Parent $worker) 'edit_cycle.py'
+& $python -I -B $cycle --db $newDb --plan-file $planFile --task parsing --attempt e1 --cwd $repo --codex $codex --allow-edits --branch parser-check --prompt-file $editBrief --allow-file src/parser.py --check tests/test_parser.py --check tests/test_tokens.py --usage
+~~~
+
+One Python coordinator replaces five CLI launches (`init`, `submit-edit`, `serve`, `result` and `integrate`). The App Server runs separately. Each unittest file still runs in its own process, first in the worker checkout and again in a fresh integration worktree. The command never retries, starts a repair chat, switches your checkout or pushes. A control request during the turn, a shutdown before integration or a timeout prevents automatic promotion.
+
+Automatic integration rejects overlap between `--allow-file` and the explicit input paths of approved check profiles. To change a test or a build manifest, use separate steps and review the changes before integration. Other edited files can still influence tests indirectly.
+
+Keep the JSON private. `result` records the attempt before integration, `service` records the dispatcher exit and `integration` is null if skipped. Exit code 0 requires `integration.stage` to be `integrated`. Inspect `timing_ms` for the three stages. Independent acceptance remains a separate step.
+
+If the command fails or its reply is lost, inspect the original ledger before starting any more work. Read the receipt if integration started.
+
+~~~powershell
+& $python -I -B $worker --db $newDb status
+& $python -I -B $worker --db $newDb result --attempt e1
+& $python -I -B $worker --db $newDb integration --branch parser-check
+~~~
+
+Only for an unfinished integration after the coordinator stops, run `& $python -I -B $worker --db $newDb recover-integration --branch parser-check`. This reconciles the receipt with the existing Git ref without repeating the write.
+
+### Measure coordinator overhead offline
+
+Run the [benchmark](../../../benchmarks/edit_cycle.py) from the source repository root. Point `$baselineScripts` and `$candidateScripts` at trusted `skills/autshift/scripts` directories and `$lab` at a private temporary directory. Use the same scripts for both modes to isolate the effect of combining commands.
+
+~~~powershell
+& $python -I -B benchmarks/edit_cycle.py --mode separate --scripts $baselineScripts --lab $lab --runs 1
+& $python -I -B benchmarks/edit_cycle.py --mode combined --scripts $candidateScripts --lab $lab --runs 1
+~~~
+
+Alternate the order across pairs. The benchmark simulates the model and uses real Git and two unittest files in fresh repositories. On POSIX it uses `--portable`. Compare `runs[].tree`, `edit_checks` and `integration_checks` first. Expect `python_cli` to change from five to one and `python_tests` to stay at four. Compare `git_calls`, `python_supervisors` and `wall_seconds` separately. These measurements exclude real model latency.
 
 ## Run consecutive independent reviews
 
@@ -53,7 +91,7 @@ If the ChatGPT profile cannot be matched between reviews, the dispatcher prevent
 
 ## Select context for a review or edit
 
-These options are repeatable on `submit` and `submit-edit`. Paths are exact, relative to `--cwd`, with forward slashes. Review the selected content before submission. The dispatcher appends it to the brief as data with source labels. The worker can still read other files permitted by its sandbox.
+These options are repeatable on `submit`, `submit-edit` and `edit_cycle.py`. Paths are exact, relative to `--cwd`, with forward slashes. Review the selected content before submission. The dispatcher appends it to the brief as data with source labels. The worker can still read other files permitted by its sandbox.
 
 | Selector | Source included |
 |---|---|

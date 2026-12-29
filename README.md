@@ -126,6 +126,8 @@ Use `start --drain` or `serve --drain` to exit as soon as the [batch finishes](s
 
 `dispatcher.py --db PATH forecast` estimates operation times from adaptive runs and reports measured errors. Development and repair use separate histories. Mark a manually assigned fix with `submit-edit --phase repair`. Automatic repairs already carry that label.
 
+For one independent task, [run an approved edit in one command](skills/autshift/references/execution.md#run-one-approved-edit-in-one-command). `edit_cycle.py` uses a new private ledger and one Python coordinator for submission, editing, checks and integration. Authorize the edit, trusted tests and new local `autshift/NAME` branch explicitly. Each test file still runs in a separate process, first on the edit and again on the integration candidate. The command never pushes.
+
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 
 The [live trial](docs/parallel.ru.md) follows two chats fixing JSON number overflow and inconsistent GPU readings through to a [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [Windows reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.
