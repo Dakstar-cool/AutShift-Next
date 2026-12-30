@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
 
 import verify
 
@@ -21,6 +23,56 @@ _CLEAN_STATUS = re.compile(
     rb"# branch\.oid (" + _OID + rb")\0# branch\.head [^\x00-\x20\x7f]+\0"
     rb"(?:# branch\.upstream [^\x00-\x20\x7f]+\0"
     rb"(?:# branch\.ab (?:\+[0-9]+ -[0-9]+|\+\? -\?)\0)?)?")
+
+
+def _machine_git():
+    """Recognize only a recent system installation in the default Program Files directory."""
+    import winreg
+
+    def value(key, name):
+        flags = winreg.KEY_QUERY_VALUE | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\" + key, 0, flags) as handle:
+            data, kind = winreg.QueryValueEx(handle, name)
+        if kind != winreg.REG_SZ:
+            raise ValueError("unexpected Git installation metadata")
+        return data
+
+    root = Path(value("GitForWindows", "InstallPath"))
+    version = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:\.\d+)?", value("GitForWindows", "CurrentVersion"))
+    if (version and tuple(map(int, version.groups())) >= (2, 40)
+            and root.is_absolute() and not root.drive.startswith("\\")
+            and root == Path(value(r"Microsoft\Windows\CurrentVersion", "ProgramFilesDir")) / "Git"):
+        return root
+    return None
+
+
+def git_executable():
+    """Skip the Git for Windows launcher without changing PATH or replacing custom Git."""
+    selected = shutil.which("git")
+    if sys.platform != "win32" or not selected:
+        return selected
+    wrapper = Path(selected)
+    if not wrapper.is_absolute() or wrapper.name.lower() != "git.exe":
+        return selected
+    try:
+        root = _machine_git()
+        if root is None or wrapper != root / "cmd/git.exe":
+            return selected
+        native = root / "mingw64/bin/git.exe"
+        # Standard Git installations use hard links for built-ins. Reject
+        # reparse points (including junctions) on either path.
+        for path in (wrapper, native):
+            for entry in (*reversed(path.parents), path):
+                info = entry.lstat()
+                kind = stat.S_ISREG if entry == path else stat.S_ISDIR
+                if (not kind(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    return selected
+        if wrapper.samefile(root / "cmd/git.exe"):
+            return str(native)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    return selected
 
 
 def read_turn(path: Path, *, thread: str, turn: str) -> str:
@@ -114,19 +166,67 @@ def _edit_config(root, run):
     return keys, None
 
 
+def _plain_index(data):
+    """Recognize only checksummed SHA-1 v2 indexes with plain stage-zero files.
+
+    https://git-scm.com/docs/gitformat-index. Unknown encodings, flags and
+    extensions must go to Git. In particular never interpret a split index.
+    """
+    import hashlib
+    import struct
+
+    if not data or len(data) < 32 or data[:8] != b"DIRC\0\0\0\2":
+        return None
+    end = len(data) - 20
+    count = int.from_bytes(data[8:12], "big")
+    if (count > (end - 12) // 64
+            or hashlib.sha1(memoryview(data)[:end], usedforsecurity=False).digest() != data[end:]):
+        return None
+    pos = 12
+    previous = b""
+    files = {}
+    for _ in range(count):
+        if pos + 64 > end:
+            return None
+        mode, oid, flags = struct.unpack_from(">24xI12x20sH", data, pos)
+        # Exact length only. This also excludes assume-valid, extended flags,
+        # conflicts and the long-name sentinel.
+        if not 0 < flags < 0xfff or mode not in (0o100644, 0o100755) or not any(oid):
+            return None
+        stop = pos + 62 + flags
+        following = pos + ((62 + flags + 8) & ~7)
+        if following > end or any(data[stop:following]):
+            return None
+        name = data[pos + 62:stop]
+        if (name <= previous or b"\0" in name or b"\\" in name
+                or any(part in (b"", b".", b"..", b".git") for part in name.lower().split(b"/"))):
+            return None
+        try:
+            path = name.decode("utf-8")
+        except UnicodeError:
+            return None
+        files[path] = (b"100644" if mode == 0o100644 else b"100755", oid.hex().encode("ascii"))
+        previous, pos = name, following
+    # A cache-tree has no effect on path visibility. Do not use its contents.
+    if pos != end and (pos + 8 > end or data[pos:pos + 4] != b"TREE"
+                       or int.from_bytes(data[pos + 4:pos + 8], "big") != end - pos - 8):
+        return None
+    return files
+
+
 def _index_bytes(admin):
-    """Only self-contained, ordinary v2 indexes. Never interpret entries here."""
+    """Only self-contained, ordinary v2 indexes."""
     try:
         index = admin / "index"
         if index.is_symlink() or index.is_junction() or index.stat().st_nlink != 1:
             return None
-        data = _small_file(index, 2**20)
+        data = _small_file(index, 4 << 20)
     except (OSError, RuntimeError):
         return None
-    # Reject possible split and sparse extension markers anywhere, even
-    # inside a pathname. False positives only cost a normal Git inspection.
+    # A marker may be in a name rather than in an extension. Require a
+    # complete structural check in that case, or leave the read to Git.
     if (data and len(data) >= 32 and data.startswith(b"DIRC\0\0\0\2")
-            and b"link" not in data and b"sdir" not in data):
+            and ((b"link" not in data and b"sdir" not in data) or _plain_index(data) is not None)):
         return data
     return None
 
@@ -197,7 +297,7 @@ def known_detached(root, common, admin, revision):
 
 def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
     """Observe a clean checkout without locking out later edits."""
-    git = shutil.which("git")
+    git = git_executable()
     if not git:
         raise ValueError("Git is unavailable")
     try:
@@ -253,6 +353,11 @@ def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
             prior = head("--show-prefix", "--show-toplevel")
         elif snapshot:
             index = _index_bytes(snapshot[2])
+            if (sys.platform == "win32" and index and int.from_bytes(index[8:12], "big") > 128
+                    and b"fscache" not in snapshot[1].lower()):
+                # Git for Windows can enumerate metadata by directory within
+                # this invocation. Never reuse status across Git processes.
+                base.extend(["-c", "core.fscache=true"])
         clean = _CLEAN_STATUS.fullmatch(run("status", "--porcelain=v2", "--branch",
                                             "--no-ahead-behind", "--no-show-stash", *status))
         if not clean:
@@ -268,7 +373,13 @@ def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
         visibility = _INSPECTIONS.get().setdefault("visible", {})
         proof = (snapshot, index)
     if index is None or visibility.get(root) != proof:
-        _visible_index(run)
+        # Keep the normal Git path for small primary checkouts. Fresh linked
+        # and large indexes can establish visibility from the same raw bytes.
+        eligible = (index is not None and len(before) == 40 and
+                    (linked is not None or root in _INSPECTIONS.get().get("detached", {})
+                     or int.from_bytes(index[8:12], "big") > 128))
+        if not eligible or _plain_index(index) is None:
+            _visible_index(run)
     if not for_edit and run("status", "--porcelain=v1", *status):
         raise ValueError("Git checkout is not clean")
     # Re-read HEAD *after* status and the index. Only reuse Git's commit-type

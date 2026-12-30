@@ -8,7 +8,6 @@ from io import BytesIO
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -68,7 +67,7 @@ def validate_paths(paths: list[str]) -> list[str]:
 
 
 def _git(directory, *args, data=b"", missing=False, probe=False):
-    git = shutil.which("git")
+    git = sources.git_executable()
     if not git:
         raise ValueError("Git unavailable")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
@@ -287,7 +286,7 @@ def _linked(root, target, revision, *, clean=False):
 
 def _manifest(root, tree=None):
     """Compare exact modes, paths and objects, including special index flags."""
-    # Full content IDs only. The index is always read directly from Git.
+    # Full content IDs only. Never cache the live index manifest.
     cache = _MANIFESTS.get() if tree else None
     if tree is not None:
         _oid(tree)
@@ -316,7 +315,7 @@ def _manifest(root, tree=None):
         if mode not in (b"100644", b"100755"):
             raise ValueError("symlinks and gitlinks are unsupported")
         files[name.decode("utf-8")] = (mode, oid)
-    if cache is not None and len(cache) < 3 and len(output) <= 2**20:
+    if cache is not None and len(cache) < 3 and len(output) <= 4 << 20:
         cache[root, tree] = files = MappingProxyType(files)
         if include_dirs:
             state.setdefault("directories", {})[root, tree] = directories
@@ -325,21 +324,25 @@ def _manifest(root, tree=None):
 
 def _files(target):
     # Include ignored paths and embedded repositories which status can omit.
-    stack = [target]
+    stack = [(os.fspath(target), "")]
     while stack:
-        for path in stack.pop().iterdir():
-            if path == target / ".git":
-                continue
-            info = path.lstat()
-            if (stat.S_ISLNK(info.st_mode) or path.name.casefold() == ".git"
-                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise ValueError("unsafe worktree entry")
-            if stat.S_ISDIR(info.st_mode):
-                stack.append(path)
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                yield path.relative_to(target).as_posix()
-            else:
-                raise ValueError("expected regular, unlinked files")
+        directory, prefix = stack.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not prefix and entry.name == ".git":
+                    continue
+                # DirEntry on Windows omits the hard-link count. Always ask
+                # the filesystem for the actual count before accepting a file.
+                info = os.lstat(entry.path) if os.name == "nt" else entry.stat(follow_symlinks=False)
+                if (stat.S_ISLNK(info.st_mode) or entry.name.casefold() == ".git"
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise ValueError("unsafe worktree entry")
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append((entry.path, prefix + entry.name + "/"))
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    yield prefix + entry.name
+                else:
+                    raise ValueError("expected regular, unlinked files")
 
 
 def _changes(before, after):
@@ -353,12 +356,29 @@ def create(repo: Path, target: Path, revision: str) -> None:
     _checkout(root, _plain(target), revision)
 
 
+def _checkout_options(root):
+    """Parallelize large checkouts without overriding an existing local policy."""
+    cache = sources._INSPECTIONS.get()
+    if not cache or "verified" not in cache:
+        return ()
+    snapshot = sources._config_snapshot(root)
+    if not snapshot or cache["verified"] != snapshot[:2] or b"checkout" in snapshot[1].lower():
+        return ()
+    # Git itself knows how many entries have to be populated. Small trees
+    # stay sequential even when the host can support parallel checkouts.
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    workers = min(4, cpus)
+    if workers < 2:
+        return ()
+    return ("-c", f"checkout.workers={workers}", "-c", "checkout.thresholdForParallelism=1024")
+
+
 def _checkout(root, target, revision):
     """Create the detached checkout after validating the source and its immutable tree."""
     if target.is_relative_to(root) or os.path.lexists(target):
         raise ValueError("expected a new worktree outside the source checkout")
     target.mkdir(parents=True, exist_ok=False)
-    _git(root, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
+    _git(root, *_checkout_options(root), "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
     _linked(root, target, revision, clean=True)
 
 
@@ -376,8 +396,23 @@ def _commit(root, target, revision, before, allowed, message):
     return {"commit": commit, "files": sorted(changed)}
 
 
+def _worker_index(target):
+    """Use a fresh index only for a linked checkout proven in this cycle."""
+    cache = sources._INSPECTIONS.get()
+    saved = cache and cache.get("detached", {}).get(target)
+    if saved and sources._config_snapshot(target) == saved[0]:
+        admin = saved[0][2]
+        data = sources._index_bytes(admin)
+        files = sources._plain_index(data)
+        if files is not None:
+            if sources._config_snapshot(target) != saved[0] or sources._index_bytes(admin) != data:
+                raise ValueError("Git index or configuration changed during inspection")
+            return files
+    return _manifest(target)
+
+
 def _unstaged(target, revision, before):
-    if _manifest(target) != before:
+    if _worker_index(target) != before:
         raise ValueError("worker changed the Git index")
     changed = set(_files(target)) ^ before.keys()
     diff = _git(target, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",

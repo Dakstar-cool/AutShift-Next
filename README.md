@@ -132,6 +132,8 @@ For one independent task, [run an approved edit in one command](skills/autshift/
 
 Within a cycle the coordinator reuses separate SQLite connections for reads and writes. For a small source checkout, it can recheck every file against the Git tree in process and verify loose commits without launching `git cat-file`. Git still checks the worker and integration checkouts and runs `status` on the source before publication. [Compare two versions offline](skills/autshift/references/execution.md#measure-coordinator-overhead-offline) to see Git launches by subcommand, time spent in Git, integration time and total time for the same edit and tests.
 
+For larger trees, Git can populate each detached worktree with up to four workers. The coordinator can verify an ordinary v2 index in process and still walks every worker file before staging. Add `--files 4096` to the paired benchmark to time both checkouts, the snapshot and independent source inspections separately.
+
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 
 The [live trial](docs/parallel.ru.md) follows two chats fixing JSON number overflow and inconsistent GPU readings through to a [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [Windows reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.

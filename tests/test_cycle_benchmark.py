@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,7 @@ class GitMeasurements(unittest.TestCase):
             self.assertIs(subprocess.run, original)
             self.assertEqual(original.call_count, 4)
         self.assertEqual(stats, {"git_calls": 3, "git_seconds": 6,
+                                 "git_seconds_by_command": {"ls-tree": 3, "other": 3},
                                  "git_by_command": {"ls-tree": 2, "other": 1}})
 
     def test_missing_launch_and_exceptions_restore_runner(self):
@@ -59,6 +61,25 @@ class GitMeasurements(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed"), bench.measure_git({"git_calls": 0}):
             raise ValueError("failed")
         self.assertIs(subprocess.run, original)
+
+    def test_disjoint_stages_include_direct_and_in_process_source_reads(self):
+        source = Path("source")
+        git = SimpleNamespace(git_candidate=lambda root: root)
+        wt = SimpleNamespace(base=lambda root: git.git_candidate(root),
+                             snapshot=lambda root: wt.base(root),
+                             _checkout=lambda root: wt.base(root))
+        functions = (wt.base, wt._checkout, wt.snapshot, git.git_candidate)
+        stats = {}
+        with patch("time.perf_counter", side_effect=[1, 4, 5, 9, 10, 15, 16, 22]), \
+                bench.measure_stages(stats, source, wt, git):
+            self.assertEqual(wt._checkout(source), source)
+            self.assertEqual(wt.snapshot(source), source)
+            self.assertEqual(wt.base(source), source)
+            self.assertEqual(git.git_candidate(source), source)
+            self.assertEqual(wt.base(Path("worker")), Path("worker"))
+        self.assertEqual(stats["stage_counts"], {"checkout": 1, "snapshot": 1, "source": 2})
+        self.assertEqual(stats["stage_seconds"], {"checkout": 3, "snapshot": 4, "source": 11})
+        self.assertEqual((wt.base, wt._checkout, wt.snapshot, git.git_candidate), functions)
 
 
 class CycleBenchmark(unittest.TestCase):
@@ -110,3 +131,28 @@ class CycleBenchmark(unittest.TestCase):
                 bench.main()
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(json.loads(output.getvalue())["median"]["git_calls"], 9)
+
+    def test_fixture_includes_tests_in_total_and_reproduces_bytes(self):
+        first, second = self.root / "first", self.root / "second"
+        names = bench.fixture(first, 69)
+        self.assertEqual(names, bench.fixture(second, 69))
+        self.assertEqual(len(names), 69)
+        self.assertTrue({"value.py", *bench.CHECKS, "pkg001/item01.txt"} <= names)
+        self.assertEqual(names, {p.relative_to(first).as_posix() for p in first.rglob("*") if p.is_file()})
+        for path in names:
+            data = (first / path).read_bytes()
+            self.assertEqual(data, (second / path).read_bytes())
+            if path.startswith("pkg"):
+                self.assertEqual(len(data), 512)
+
+    def test_files_option_applies_to_every_pair_and_rejects_bad_sizes(self):
+        args = [str(SOURCE), "--mode", "combined", "--files"]
+        paired = ["--baseline", str(bench.DEFAULT), "--candidate", str(bench.DEFAULT), "--pairs", "1"]
+        for params in (["4096"], ["2", *paired], ["16385", *paired]):
+            with self.subTest(params=params), patch.object(sys, "argv", args + params), \
+                    patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                bench.main()
+        with patch.object(sys, "argv", [*args, "4096", *paired]), patch.object(sys, "stdout", io.StringIO()), \
+                patch.object(bench, "sample", return_value=result(1, 9)) as run:
+            bench.main()
+            self.assertEqual([call.kwargs["files"] for call in run.call_args_list], [4096, 4096])

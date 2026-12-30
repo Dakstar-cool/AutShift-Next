@@ -8,6 +8,8 @@ Each sample has an independent checkout and database.
 Only the model is simulated. Both test files must pass in both worktrees.
 For paired runs, git_by_command counts direct launches and git_seconds
 includes process startup, waiting and output collection for those commands.
+Add --files 4096 to paired runs for a deterministic 4096-file checkout and
+disjoint checkout, snapshot and source inspection timings.
 """
 
 from contextlib import contextmanager, nullcontext
@@ -28,6 +30,8 @@ GIT_COMMANDS = frozenset("""
     rev-parse show-ref status symbolic-ref update-index update-ref worktree write-tree
 """.split())
 CHECKS = ["tests/test_value.py", "tests/test_double.py"]
+MIN_FILES = 1 + len(CHECKS)
+MAX_FILES = 16384
 BEFORE = b"N = 0\n"
 AFTER = b"N = 2\n"
 BRIEF = "Set N to 2 in value.py."
@@ -79,6 +83,7 @@ def measure_git(stats):
 
     original = subprocess.run
     counts = stats["git_by_command"] = {}
+    durations = stats["git_seconds_by_command"] = {}
     stats["git_seconds"] = 0.0
 
     def timed(*args, **kwargs):
@@ -89,7 +94,9 @@ def measure_git(stats):
         try:
             return original(*args, **kwargs)
         finally:
-            stats["git_seconds"] += perf_counter() - start
+            elapsed = perf_counter() - start
+            stats["git_seconds"] += elapsed
+            durations[name] = durations.get(name, 0.0) + elapsed
             counts[name] = counts.get(name, 0) + 1
 
     subprocess.run = timed
@@ -102,7 +109,48 @@ def measure_git(stats):
     require(sum(counts.values()) == stats["git_calls"], "incomplete Git command accounting")
 
 
-def invoke(scripts, action, argv, *, paired=False):
+@contextmanager
+def measure_stages(stats, repo, wt, sources):
+    """Time top-level operations in the synchronous combined cycle only."""
+    from time import perf_counter
+
+    active = False
+    counts = stats["stage_counts"] = {}
+    seconds = stats["stage_seconds"] = {}
+
+    def observe(func, stage):
+        def timed(*args, **kwargs):
+            nonlocal active
+            if active or (stage == "source" and args[0] != repo):
+                return func(*args, **kwargs)
+            active = True
+            start = perf_counter()
+            try:
+                return func(*args, **kwargs)
+            finally:
+                elapsed = perf_counter() - start
+                active = False
+                seconds[stage] = seconds.get(stage, 0.0) + elapsed
+                counts[stage] = counts.get(stage, 0) + 1
+        return timed
+
+    # base() can check the source in process. Publication can call
+    # git_candidate() directly, and nested source checks belong to their caller.
+    hooks = [(wt, "_checkout", "checkout"), (wt, "snapshot", "snapshot"),
+             (wt, "base", "source"), (sources, "git_candidate", "source")]
+    originals = []
+    try:
+        for module, name, stage in hooks:
+            func = getattr(module, name)
+            originals.append((module, name, func))
+            setattr(module, name, observe(func, stage))
+        yield
+    finally:
+        for module, name, func in originals:
+            setattr(module, name, func)
+
+
+def invoke(scripts, action, argv, *, paired=False, stages=False):
     """Run inside each timed Python invocation. The parent starts the clock."""
     from time import perf_counter
 
@@ -171,7 +219,11 @@ def invoke(scripts, action, argv, *, paired=False):
             return receipt
 
         test_runner.run = timed_checks
-        with measure_git(stats) if paired else nullcontext():
+        timings = nullcontext()
+        if stages:
+            import worktrees
+            timings = measure_stages(stats, root / "source", worktrees, worktrees.sources)
+        with timings, measure_git(stats) if paired else nullcontext():
             result = cycle.run(cycle.cli(argv))
     else:
         sys.argv = [cli.__file__, *argv]
@@ -202,7 +254,25 @@ def commands(root, mode):
     }
 
 
-def sample(root, scripts, mode, *, paired=False):
+def fixture(repo, files):
+    """Create tracked paths outside the timed interval, with some shared blobs."""
+    names = {"value.py", *CHECKS}
+    (repo / "tests").mkdir(parents=True)
+    for i, name in enumerate(CHECKS, 1):
+        (repo / name).write_bytes(SPEC.format(factor=i, expected=2 * i).encode())
+    (repo / "value.py").write_bytes(BEFORE)
+    for i in range(files - MIN_FILES):
+        folder, offset = divmod(i, 64)
+        name = f"pkg{folder:03d}/item{offset:02d}.txt"
+        path = repo / name
+        if not offset:
+            path.parent.mkdir()
+        path.write_bytes(f"value {i % 1024:04d}".encode().ljust(511, b".") + b"\n")
+        names.add(name)
+    return names
+
+
+def sample(root, scripts, mode, *, paired=False, files=None):
     import subprocess
     from time import perf_counter
 
@@ -215,22 +285,23 @@ def sample(root, scripts, mode, *, paired=False):
         command = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Benchmark",
                    "-c", "user.email=bench@example.invalid", *args]
         return subprocess.run(command, cwd=repo, env=env, capture_output=True, check=True,
-                              timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip().decode("ascii")
+                              timeout=90 if files and files >= 1024 else 30,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip().decode("ascii")
 
-    (repo / "tests").mkdir(parents=True)
-    for i, name in enumerate(CHECKS, 1):
-        (repo / name).write_bytes(SPEC.format(factor=i, expected=2 * i).encode())
-    (repo / "value.py").write_bytes(BEFORE)
+    names = fixture(repo, files if files is not None else MIN_FILES)
     git("init", "-q", "-b", "main")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
+    if files is not None:
+        require(len(names) == files and set(git("ls-tree", "-r", "--name-only", base).splitlines()) == names,
+                "unexpected fixture paths")
     plan = dict(v=1, plan=1, goal="value", tasks=[dict(id="value", required=["check"],
                 depends_on=[], priority=2, resources={"memory_mib": 512})])
     (root / "plan.json").write_bytes(json.dumps(plan).encode())
     (root / "brief.txt").write_bytes(BRIEF.encode())
     (root / ("codex.exe" if os.name == "nt" else "codex")).touch(mode=0o700)
-    entry = "--invoke-paired" if paired else "--invoke"
+    entry = "--invoke-stages" if files is not None else "--invoke-paired" if paired else "--invoke"
     calls = {key: [sys.executable, "-I", "-B", HERE, entry, scripts, key, *argv]
              for key, argv in commands(root, mode).items()}
     outputs, stages = {}, {}
@@ -282,11 +353,15 @@ def sample(root, scripts, mode, *, paired=False):
                 edit_checks=edit["checks"], integration_checks=integration["checks"])
     if paired:
         # Confirm actual checkout contents as well as the committed trees.
-        for item in (edit, integration):
+        for item, commit in ((edit, edit["snapshot"]), (integration, integration["candidate"])):
             target = Path(item["worktree"])
             require(target.parent == root and (target / "value.py").read_bytes() == AFTER
                     and all((target / name).read_bytes() == (repo / name).read_bytes() for name in CHECKS),
                     "unexpected worktree contents")
+            if files is not None:
+                require(git("-C", str(target), "rev-parse", "HEAD") == commit
+                        and not git("-C", str(target), "status", "--porcelain", "--untracked-files=all"),
+                        "unexpected final worktree")
         phases = {name + "_seconds": combined["timing_ms"][name] / 1000 for name in PHASES}
         batches = counters[0]["batches"]
         require(row["git_calls"] > 0 and min(phases.values()) >= 0 and sum(phases.values()) <= wall + 0.000002
@@ -294,11 +369,21 @@ def sample(root, scripts, mode, *, paired=False):
         git_seconds = counters[0]["git_seconds"]
         require(0 < git_seconds <= wall, "invalid Git duration")
         row.update(phases, base=base, checks_seconds=sum(batches), outside_checks_seconds=wall - sum(batches),
-                   git_by_command=counters[0]["git_by_command"], git_seconds=git_seconds)
+                   git_by_command=counters[0]["git_by_command"], git_seconds=git_seconds,
+                   git_seconds_by_command=counters[0]["git_seconds_by_command"])
+        if files is not None:
+            timed, counts = counters[0]["stage_seconds"], counters[0]["stage_counts"]
+            require(counts["checkout"] == 2 and counts["snapshot"] == 1 and counts["source"] > 0
+                    and min(timed.values()) > 0 and sum(timed.values()) <= row["outside_checks_seconds"],
+                    "invalid stage measurements")
+            row.update(files=files, checkouts=counts["checkout"], snapshots=counts["snapshot"],
+                       source_inspections=counts["source"], checkout_seconds=timed["checkout"],
+                       snapshot_seconds=timed["snapshot"], source_seconds=timed["source"],
+                       targeted_seconds=sum(timed.values()))
     return row
 
 
-def compare(paths, lab, pairs):
+def compare(paths, lab, pairs, files=None):
     """Keep process startup in the measurement, fixture setup and verification outside it."""
     import hashlib
     import shutil
@@ -324,7 +409,7 @@ def compare(paths, lab, pairs):
     for i in range(pairs):
         for side in (SIDES if i % 2 == 0 else SIDES[::-1]):
             with tempfile.TemporaryDirectory(prefix="as-cycle-", dir=lab) as directory:
-                row = sample(Path(directory).resolve(), paths[side], "combined", paired=True)
+                row = sample(Path(directory).resolve(), paths[side], "combined", paired=True, files=files)
             require(before == identity() and git == shutil.which("git"), "scripts or Git changed")
             require(not runs or all(row[key] == runs[0][key] for key in
                                     ("base", "tree", "python_tests", "edit_checks", "integration_checks")),
@@ -352,8 +437,11 @@ def main():
     for side in SIDES:
         parser.add_argument("--" + side, type=Path, metavar="SCRIPTS")
     parser.add_argument("--pairs", type=int, help="alternating combined cycles per version (default 5)")
+    parser.add_argument("--files", type=int, help=f"paired fixture size including tests ({MIN_FILES}..{MAX_FILES})")
     options = parser.parse_args()
     paired = options.baseline is not None or options.candidate is not None or options.pairs is not None
+    if options.files is not None and (not paired or not MIN_FILES <= options.files <= MAX_FILES):
+        parser.error(f"--files requires paired runs and a total of {MIN_FILES}..{MAX_FILES} files")
     if paired:
         if (options.mode != "combined" or not options.baseline or not options.candidate
                 or options.scripts is not None or options.runs is not None):
@@ -369,7 +457,7 @@ def main():
     if options.lab is not None:
         options.lab.mkdir(parents=True, exist_ok=True)
     if paired:
-        results = compare(paths, options.lab, count)
+        results = compare(paths, options.lab, count, files=options.files)
     else:
         runs = []
         for _ in range(count):
@@ -383,7 +471,8 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["--invoke"], ["--invoke-paired"]):
-        invoke(sys.argv[2], sys.argv[3], sys.argv[4:], paired=sys.argv[1] == "--invoke-paired")
+    if sys.argv[1:2] in (["--invoke"], ["--invoke-paired"], ["--invoke-stages"]):
+        invoke(sys.argv[2], sys.argv[3], sys.argv[4:], paired=sys.argv[1] != "--invoke",
+               stages=sys.argv[1] == "--invoke-stages")
     else:
         main()
