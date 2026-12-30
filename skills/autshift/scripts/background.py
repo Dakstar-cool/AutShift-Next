@@ -52,7 +52,8 @@ def _posix_path(value, *, directory=False, codex=False):
 
 def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
                *, portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
-               reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False):
+               reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False,
+               profile=None, codex_reserve_percent=None):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -60,7 +61,7 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
         raise ValueError("expected a lowercase hexadecimal dispatcher token")
     if type(jobs) is not int or not 1 <= jobs <= 8 or type(allow_edits) is not bool:
         raise ValueError("invalid slot count or edit permission")
-    extra = ["--jobs", str(jobs)] if jobs != 1 else []
+    extra = ["--jobs", str(jobs)] if jobs != 1 or profile is not None else []
     if type(adaptive) is not bool or type(usage) is not bool or type(drain) is not bool:
         raise ValueError("invalid scheduler flags")
     if type(execution) is not str or execution not in ("auto", "direct", "orchestrated"):
@@ -77,6 +78,14 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
         extra.append("--usage")
     if adaptive:
         extra.append("--adaptive")
+    if profile is not None:
+        if not adaptive or profile not in ("night", "autonomous", "hybrid"):
+            raise ValueError("invalid shift profile")
+        extra.extend(("--profile", profile))
+    if codex_reserve_percent is not None:
+        if profile is None or type(codex_reserve_percent) is not int or not 0 <= codex_reserve_percent <= 100:
+            raise ValueError("invalid Codex reserve")
+        extra.extend(("--codex-reserve-percent", str(codex_reserve_percent)))
     if reserve_mib is not None:
         if not adaptive or type(reserve_mib) is not int or not 256 <= reserve_mib <= 2**30:
             raise ValueError("invalid host memory reserve")
@@ -113,7 +122,8 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
 
 def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
            portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
-           reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False):
+           reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False,
+           profile=None, codex_reserve_percent=None):
     """Return the dispatcher process. The caller verifies readiness against the ledger token."""
     if type(portable) is not bool:
         raise ValueError("invalid portable option")
@@ -131,7 +141,8 @@ def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1
     argv = _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token,
                       jobs, allow_edits, portable=portable, cgroup_root=cgroup_root,
                       adaptive=adaptive, check_jobs=check_jobs, usage=usage, reserve_mib=reserve_mib,
-                      drain=drain, execution=execution, reuse_process=reuse_process)
+                      drain=drain, execution=execution, reuse_process=reuse_process,
+                      profile=profile, codex_reserve_percent=codex_reserve_percent)
     return subprocess.Popen(
         argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

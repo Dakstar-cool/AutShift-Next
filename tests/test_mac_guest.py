@@ -25,6 +25,7 @@ DB = ["--db", "/srv/private db/queue.db"]
 QUOTA = ["--cgroup-root", "/sys/fs/cgroup/agent.slice"]
 CWD = ["--cwd", "/srv/проект 'one' & $HOME"]
 CHECK = ["check", *CWD, "--test", "tests/test_gate.py", *QUOTA]
+CAPACITY = ["capacity", *CWD, "--codex", "/opt/bin/codex", "--profile", "hybrid", *QUOTA]
 LIMITS = {"hard_limits": True, "limit_mode": "linux_cgroup_v2"}
 PASSED = {"passed": True, "reason": "passed", "count": 2, "skipped": 0}
 FAILED = {"passed": False, "reason": "test_failed", "count": 2, "skipped": 0}
@@ -32,6 +33,8 @@ RETRY = [*DB, "retry-checks", "--attempt", "edit", "--stopped", *QUOTA]
 MERGE = [*DB, "integrate", "--attempt", "edit", "--branch", "trial", *QUOTA]
 SUCCESSES = {
     "check": {**LIMITS, **PASSED},
+    "capacity": {**LIMITS, "profile": "hybrid", "codex_reserve_percent": 50,
+                 "account": {"known": False, "allowed": False}, "host": {}, "available": {}},
     "integrate": {**LIMITS, "stage": "integrated", "checks": PASSED, "error": None},
     "retry-checks": {**LIMITS, "stage": "passed", "checks": PASSED},
     "start": {**LIMITS, "state": "started", "pid": 42},
@@ -151,6 +154,46 @@ class MacGuestTests(unittest.TestCase):
                                                       "--reuse-process"]), (2, None))
                         self.run_lima.assert_not_called()
 
+    def test_profiles_keep_explicit_or_delegated_guest_quotas(self):
+        for action in ("start", "serve", "capacity"):
+            for profile in ("night", "autonomous", "hybrid"):
+                with self.subTest(action=action, profile=profile):
+                    options = [action, *CWD, "--codex", "/opt/bin/codex", "--codex-reserve-percent", "65",
+                               "--profile", profile, "--jobs", "1", "--reserve-mib", "5120"]
+                    args = options if action == "capacity" else [*DB, *options]
+                    receipt = SUCCESSES[action].copy()
+                    if action == "capacity":
+                        receipt.update(profile=profile, codex_reserve_percent=65)
+                    self.assertEqual(self.invoke([*DISPATCH, *args, *QUOTA], response(receipt))[0], 0)
+                    self.assertEqual(self.run_lima.call_args.args[0][10:], [DISPATCH[-2], *args, *QUOTA])
+                    self.assertEqual(self.invoke([*DISPATCH, *args]), (2, None))
+                    self.run_lima.assert_not_called()
+                    if action != "start":
+                        rc, _ = self.invoke(["--systemd-user", *DISPATCH, *args], response(receipt))
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(self.run_lima.call_args.args[0][-len(args):], args)
+
+    def test_reject_ambiguous_profiles_before_guest_access(self):
+        base = [*DB, "serve", *CWD, "--codex", "/opt/bin/codex", *QUOTA]
+        for args in ([*DB, *CAPACITY], [*CAPACITY[:-4], *QUOTA], [*CAPACITY, "--adaptive"],
+                     [*CAPACITY, "--token", "private"], [*CAPACITY, "--portable"],
+                     [*CAPACITY, "--profile", "night"], [*CHECK, "--profile", "hybrid"],
+                     [*base, "--profile", "hybrid --portable"], [*base, "--codex-reserve-percent", "50"],
+                     *[[*CAPACITY, "--codex-reserve-percent", value] for value in ("49", "101", "1.5", "1 5")]):
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke([*DISPATCH, *args]), (2, None))
+                self.run_lima.assert_not_called()
+
+    def test_capacity_requires_successful_matching_profile_and_hard_limits(self):
+        body = SUCCESSES["capacity"]
+        argv = [*DISPATCH, *CAPACITY]
+        for change in ({"profile": "night"}, {"codex_reserve_percent": 49}, {"hard_limits": False},
+                       {"limit_mode": "portable"}, {"account": {}}, {"host": None}, {"available": None}):
+            with self.subTest(change=change):
+                self.assertEqual(self.invoke(argv, response(body | change)), (4, None))
+        self.assertEqual(self.invoke(argv, response(body, 3)), (3, None))
+        self.assertEqual(self.invoke([*argv, "--codex-reserve-percent", "70"], response(body)), (4, None))
+
     def test_drain_receipts_require_a_real_stop_reason_or_a_live_start_pid(self):
         stopped = {**LIMITS, "state": "stopped"}
         for action in ("start", "serve"):
@@ -212,7 +255,7 @@ class MacGuestTests(unittest.TestCase):
     def test_transient_user_service_only_wraps_foreground_execution(self):
         names = set()
         for route, args in (
-                (PROBE, []), (DISPATCH, CHECK[:-2]),
+                (PROBE, []), (DISPATCH, CHECK[:-2]), (DISPATCH, CAPACITY[:-2]),
                 (DISPATCH, [*DB, "serve", *CWD, "--codex", "/opt/bin/codex"]),
                 (DISPATCH, [*DB, "integrate", "--attempt", "edit", "--branch", "trial"]),
                 (DISPATCH, [*DB, "retry-checks", "--attempt", "edit", "--stopped"])):

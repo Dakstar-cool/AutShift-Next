@@ -23,6 +23,7 @@ import edit_jobs
 import ledger
 import operations
 import routing
+import shift_budget
 import test_runner
 import worker_reuse
 import worktrees
@@ -83,7 +84,7 @@ def with_context(args, prompt):
 
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument("--db", type=Path, help="trusted local shift.py ledger, required except for check")
+    p.add_argument("--db", type=Path, help="trusted local ledger, required except for check and capacity")
     sub = p.add_subparsers(dest="action", required=True)
 
     def command(name, help_text, *, attempt=False, prompt=False, cwd=False):
@@ -121,18 +122,26 @@ def cli():
     for cmd in (integrate, command("integration", "Read a local integration receipt"),
                 command("recover-integration", "Reconcile a stopped integration with the Git ref")):
         cmd.add_argument("--branch", required=True, help="name below autshift/")
-    for action, mode in (("serve", "in this console"), ("start", "in the background")):
-        worker = command(action, f"Process the queue {mode}", cwd=True)
+    for action, help_text in (("serve", "Process the queue in this console"),
+                              ("start", "Process the queue in the background"),
+                              ("capacity", "Inspect host and Codex quotas without starting a chat")):
+        worker = command(action, help_text, cwd=True)
         worker.add_argument("--codex", type=Path, required=True,
                             help="absolute path to installed codex.exe, codex or codex.js")
         limits(worker)
-        worker.add_argument("--jobs", type=int, default=1, help="1..8 concurrent slots")
+        worker.set_defaults(cpu_percent=None)
+        worker.add_argument("--profile", choices=shift_budget.PROFILES, required=action == "capacity",
+                            help="enable live host monitoring and Codex account reserve")
+        worker.add_argument("--codex-reserve-percent", type=int, help="raise the profile's account reserve")
+        worker.add_argument("--reserve-mib", type=int, help="host memory margin in adaptive mode (default 1024)")
+        worker.add_argument("--jobs", type=int, help="1..8 concurrent slots, defaults to 1 without a profile")
+        if action == "capacity":
+            continue
         worker.add_argument("--execution", choices=routing.MODES, default="orchestrated",
                             help="auto runs one independent --drain task synchronously")
         worker.add_argument("--reuse-process", action="store_true",
                             help="share a server across fresh read-only chats in a single slot")
         worker.add_argument("--adaptive", action="store_true", help="schedule operations using live capacity")
-        worker.add_argument("--reserve-mib", type=int, help="host memory margin in adaptive mode (default 1024)")
         worker.add_argument("--check-jobs", type=int, help="concurrent check batches in adaptive mode (default 1)")
         worker.add_argument("--usage", action="store_true", help="record first-turn token counts if available")
         worker.add_argument("--allow-edits", action="store_true",
@@ -159,8 +168,13 @@ def cli():
     retry.add_argument("--timeout", type=int, default=300)
     portable(retry)
     args = p.parse_args()
-    if args.action != "check" and args.db is None:
-        p.error("--db is required except for check")
+    if args.action not in ("check", "capacity") and args.db is None:
+        p.error("--db is required except for check and capacity")
+    if hasattr(args, "profile"):
+        try:
+            shift_budget.configure(args)
+        except ValueError as exc:
+            p.error(str(exc))
     return args
 
 
@@ -389,7 +403,10 @@ def execute(args, work):
                                             ON CONFLICT(attempt) DO UPDATE SET usage=excluded.usage""",
                                          (attempt, ledger.encode(usage)))
             stage = "close"
-            if reusable:
+            budget = getattr(args, "_budget", None)
+            if budget is not None and not budget.after_turn(client, result):
+                lease.abort()
+            elif reusable:
                 with ledger.session(args.db, readonly=True) as store:
                     clean = queue.job(store, attempt)["delivery"] is None and not queue.service(store)["shutdown"]
                 if clean:
@@ -428,6 +445,7 @@ def dispatch_loop(args, token):
     per_job.cpu_percent //= slots
     per_job.memory_mib //= slots
     adaptive = getattr(args, "adaptive", False)
+    budget = getattr(args, "_budget", None)
     pending = set()
     readings = None
     refresh_at = 0
@@ -436,6 +454,8 @@ def dispatch_loop(args, token):
     deadline = time.monotonic() + args.idle
     with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="autshift") as pool:
         while True:
+            if budget:
+                budget.publish()
             while not draining and len(pending) < slots:
                 if adaptive and time.monotonic() >= refresh_at:
                     with ledger.session(args.db, readonly=True) as store:
@@ -445,12 +465,18 @@ def dispatch_loop(args, token):
                         ready = store.db.execute("""
                             SELECT 1 FROM dispatch_jobs j LEFT JOIN edits e ON e.attempt=j.attempt
                             WHERE j.state='queued' OR e.stage='waiting' LIMIT 1""").fetchone()
+                        needs_chat = budget and ready and store.db.execute("""
+                            SELECT 1 FROM dispatch_jobs j LEFT JOIN dispatch_policy p ON p.attempt=j.attempt
+                            LEFT JOIN edits e ON e.attempt=j.attempt
+                            WHERE j.state='queued' AND coalesce(p.paused,0)=0
+                            AND (e.attempt IS NULL OR ?) LIMIT 1""", (args.allow_edits,)).fetchone()
                         gpu = any("vram_mib" in t["resources"] for t in store.plan["tasks"])
                     if not ready:
                         if drain and not pending:
                             return "empty"
                         break
-                    readings = operations.snapshot(args, gpu)
+                    readings = (budget.sample(gpu, bool(needs_chat), not pending)
+                                if budget else operations.snapshot(args, gpu))
                     refresh_at = time.monotonic() + 1
                 with ledger.session(args.db) as store:
                     work = queue.take(store, token, per_job.cpu_percent, per_job.memory_mib,
@@ -535,7 +561,8 @@ def serve_locked(args):
                 raise ledger.Conflict("cycle assignment changed before launch")
     reason = "error"
     try:
-        reason = _dispatch(args, token, single)
+        with shift_budget.monitor(args) if getattr(args, "profile", None) else nullcontext():
+            reason = _dispatch(args, token, single)
     except ledger.Conflict as exc:
         with ledger.session(args.db) as store:
             store.db.execute("UPDATE dispatcher SET error=?", (str(exc),))
@@ -568,7 +595,8 @@ def launch(args):
                              **({"execution": args.execution} if getattr(args, "execution", "orchestrated")
                                 != "orchestrated" else {}),
                              **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib",
-                                                             "drain", "reuse_process")
+                                                             "drain", "reuse_process", "profile",
+                                                             "codex_reserve_percent")
                                 if getattr(args, k, None)})
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -593,6 +621,12 @@ def launch(args):
 
 def run(args):
     action = args.action
+    if action == "capacity":
+        args.cwd = args.cwd.resolve(strict=True)
+        if not args.cwd.is_dir():
+            raise ValueError("provide a trusted working directory")
+        check_worker(args)
+        return execution_result(args, shift_budget.preview(args))
     if action == "check":
         check_limits(args)
         if not args.cwd.is_dir():
@@ -631,6 +665,8 @@ def run(args):
     if action == "status":
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
+            if report := shift_budget.status(store):
+                status["capacity"] = report
         try:
             with queue.exclusive(args.db):
                 status["active"] = False

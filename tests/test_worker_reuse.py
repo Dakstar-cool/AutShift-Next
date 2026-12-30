@@ -223,6 +223,14 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(self.processes[-1].closed)
         self.assertEqual([kind for kind, _ in self.events], ["open", "close"] * 4)
 
+    def test_failed_telemetry_leaves_pipe_cleanup_to_process_host(self):
+        proc = Mock()
+        with worker_reuse.Workers(lambda args: nullcontext((proc, object()))) as pool:
+            with pool.acquire(SimpleNamespace(), reusable=False) as lease:
+                lease.abort()
+            proc.stdin.close.assert_not_called()
+            proc.wait.assert_not_called()
+
     def test_one_shot_does_not_inspect_or_copy_process_metadata(self):
         proc = Mock()
         with worker_reuse.Workers(lambda args: nullcontext((proc, object()))) as pool:

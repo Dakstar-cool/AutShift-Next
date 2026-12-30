@@ -67,6 +67,11 @@ class _Lease:
         self._keep = False
         self._failed = False
 
+    def abort(self):
+        """A failed telemetry RPC can leave a writer holding the pipe lock."""
+        self._eligible = self._keep = False
+        self._failed = True
+
     def complete(self, thread, turn, result):
         """A missing or inconclusive release always retires the process."""
         if (not self._eligible or result.get("status") != "completed"

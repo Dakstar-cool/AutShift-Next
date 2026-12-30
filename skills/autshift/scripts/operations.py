@@ -100,7 +100,9 @@ def finish(store, attempt, state, details=None):
 
 def snapshot(args, gpu):
     # No SQLite locks while measuring the host or invoking the GPU utility.
-    locations = [("source", args.cwd), ("worktrees", args.db.parent)]
+    locations = [("source", args.cwd)]
+    if args.db is not None:
+        locations.append(("worktrees", args.db.parent))
     samples = resources.cpu_samples(interval=0.1, affinity=True)
     volumes, unknown = resources.volume_summary(locations)
     return {"time_utc": stamp(), "logical_cpus": os.cpu_count(),
@@ -154,6 +156,10 @@ def next_operation(store, args, readings):
         # Concurrent admissions can share the same host sample.
         op["unsampled"] = op["started"] >= (readings or {}).get("time_utc", "")
     busy = sum(op["kind"] in ("test", "build-test") for op in active)
+    budget = getattr(args, "_budget", None)
+    gate = (budget.probe_wait or budget.account()["gate"]) if budget else None
+    if gate == "codex_serial" and len(active) == busy:
+        gate = None
     waiting = []
     kinds = {}
     signatures = {}
@@ -177,6 +183,8 @@ def next_operation(store, args, readings):
             blocked[key] = "edits_disabled"
         elif kind in ("test", "build-test") and busy >= args.check_jobs:
             blocked[key] = "check_jobs"
+        elif kind in ("review", "edit") and gate:
+            blocked[key] = gate
         else:
             waiting.append(dict(item) | {"kind": kind})
     if not waiting and not blocked:

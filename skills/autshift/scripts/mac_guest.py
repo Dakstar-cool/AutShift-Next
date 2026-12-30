@@ -18,6 +18,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import brief_context
+import shift_budget
 import test_runner
 import worktrees
 
@@ -72,12 +73,16 @@ _CONTEXT = {"--context-file", "--context-lines", "--context-symbol"}
 _FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage", "--drain", "--compact"}
 _PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file"}
 _SUBMIT = {"--cwd", "--prompt-file", "--plan", "--task", "--attempt"}
-_WORKER = ({"--cwd", "--codex", "--cgroup-root"},
-           _LIMITS | {"--jobs", "--idle", "--allow-edits", "--adaptive", "--usage", "--drain",
-                      "--check-jobs", "--reserve-mib", "--execution"})
+_HOST_LIMITS = _LIMITS | {"--jobs", "--reserve-mib", "--codex-reserve-percent"}
+_WORKER_PATHS = {"--cwd", "--codex", "--cgroup-root"}
+_WORKER = (_WORKER_PATHS,
+           _HOST_LIMITS | {"--profile", "--idle", "--allow-edits", "--adaptive", "--usage", "--drain",
+                           "--check-jobs", "--execution"})
+_NO_LEDGER = {"check", "capacity"}
 # Required and optional public options. Never forward the internal serve token.
 _ACTIONS = {
     "check": ({"--cwd", "--cgroup-root"}, _LIMITS | _TESTS),
+    "capacity": (_WORKER_PATHS | {"--profile"}, _HOST_LIMITS),
     "submit": (_SUBMIT, _CONTEXT | {"--candidate", "--resume-from", "--model"}),
     "submit-edit": (_SUBMIT | {"--allow-file"}, _TESTS | _CONTEXT | {
         "--model", "--check-cpu", "--check-memory-mib", "--max-repairs", "--repair-file", "--phase", "--compact"}),
@@ -125,22 +130,23 @@ def _validate(args, probe, systemd_user):
             raise ValueError("probe requires only --cgroup-root PATH")
         _absolute(args[1])
         return "probe"
-    if len(args) >= 3 and args[0] == "--db" and args[2] != "check":
+    if len(args) >= 3 and args[0] == "--db" and args[2] not in _NO_LEDGER:
         _absolute(args[1])
         args = args[2:]
-    elif not args or args[0] != "check":
-        raise ValueError("use --db FILE before the action except for check")
+    elif not args or args[0] not in _NO_LEDGER:
+        raise ValueError("use --db FILE before the action except for check and capacity")
     action = args[0]
     if action not in _ACTIONS:
         raise ValueError("unknown dispatcher action")
     required, optional = _ACTIONS[action]
     if systemd_user:
-        if action not in ("check", "serve", "integrate", "retry-checks"):
+        if action not in ("check", "capacity", "serve", "integrate", "retry-checks"):
             raise ValueError("--systemd-user requires a foreground execution action")
         required = required - {"--cgroup-root"}
     repeatable = _TESTS | _CONTEXT | ({"--attempt"} if action == "integrate" else {"--allow-file"})
     context = {key: [] for key in _CONTEXT}
     editable, tests = [], []
+    profile = reserve = None
     seen = set()
     options = iter(args[1:])
     for key in options:
@@ -157,6 +163,14 @@ def _validate(args, probe, systemd_user):
             raise ValueError("expected a separate dispatcher option value")
         if key in _PATHS:
             _absolute(value)
+        elif key == "--profile":
+            profile = shift_budget.PROFILES.get(value)
+            if profile is None:
+                raise ValueError("invalid shift profile")
+        elif key == "--codex-reserve-percent":
+            if not re.fullmatch(r"[0-9]{1,3}", value):
+                raise ValueError("invalid Codex reserve")
+            reserve = int(value)
         elif key == "--execution" and value not in ("auto", "direct", "orchestrated"):
             raise ValueError("invalid execution mode")
         elif key == "--phase" and value not in ("development", "repair"):
@@ -167,6 +181,8 @@ def _validate(args, probe, systemd_user):
             editable.append(value)
         elif key in _TESTS:
             tests.append(value)
+    if reserve is not None and (profile is None or not profile.codex_reserve_percent <= reserve <= 100):
+        raise ValueError("Codex reserve requires a compatible shift profile")
     if "--cgroup-root" in required - seen:
         raise ValueError("execution requires --cgroup-root PATH")
     if not required <= seen or (action in ("check", "submit-edit") and not seen & _TESTS):
@@ -188,7 +204,7 @@ def _command(argv):
     parser.add_argument("--limactl", required=True, help="absolute path to the trusted Mac limactl")
     parser.add_argument("--instance", required=True, help="running local Linux instance")
     parser.add_argument("--systemd-user", action="store_true",
-                        help="use a transient user service for check, serve, integrate, retry-checks "
+                        help="use a transient user service for check, capacity, serve, integrate, retry-checks "
                              "or probe in a systemd 254+ guest with CPU and memory delegation")
     program = parser.add_mutually_exclusive_group(required=True)
     program.add_argument("--guest-dispatcher", help="absolute Linux path to dispatcher.py")
@@ -246,7 +262,7 @@ def _checks_passed(checks):
     return checks["passed"]
 
 
-def _confirm(action, obj, code, *, drain=False):
+def _confirm(action, obj, code, *, args):
     if action != "probe" and "--cgroup-root" not in _ACTIONS[action][0]:
         return  # A receipt read may legitimately describe a failed integration.
     if obj.get("limit_mode") != "linux_cgroup_v2" or type(obj.get("hard_limits")) is not bool:
@@ -260,7 +276,16 @@ def _confirm(action, obj, code, *, drain=False):
         return
     if not obj["hard_limits"]:
         raise ValueError
-    if action in ("start", "serve"):
+    if action == "capacity":
+        name = args[args.index("--profile") + 1]
+        reserve = (int(args[args.index("--codex-reserve-percent") + 1]) if "--codex-reserve-percent" in args
+                   else shift_budget.PROFILES[name].codex_reserve_percent)
+        if (code or obj.get("profile") != name or obj.get("codex_reserve_percent") != reserve
+                or not all(isinstance(obj.get(k), dict) for k in ("account", "host", "available"))
+                or not all(type(obj["account"].get(k)) is bool for k in ("known", "allowed"))):
+            raise ValueError
+    elif action in ("start", "serve"):
+        drain = "--drain" in args
         # A finite batch can finish before start observes the worker PID.
         if action == "start" and obj.get("state") == "started":
             if code or type(obj.get("pid")) is not int or obj["pid"] <= 1 or "exit_reason" in obj:
@@ -315,7 +340,7 @@ def main(argv=None):
         obj = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_unique)
         if not isinstance(obj, dict) or not obj or {"host_system", "guest_system"} & obj.keys():
             raise ValueError
-        _confirm(action, obj, reply.returncode, drain="--drain" in args)
+        _confirm(action, obj, reply.returncode, args=args)
         obj.update(host_system="Darwin", guest_system="Linux")
         output = json.dumps(obj, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):

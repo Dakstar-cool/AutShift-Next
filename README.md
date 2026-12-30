@@ -11,6 +11,8 @@ This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) pr
 
 [Local workflow](#run-a-local-shift) · [Process limits](skills/autshift/references/limits.md) · [Execution and context](skills/autshift/references/execution.md) · [Adaptive dispatch](skills/autshift/references/adaptive.md) · [Repairs and forecasts](skills/autshift/references/recovery.md) · [Parallel edits](skills/autshift/references/parallel.md) · [Background workers](skills/autshift/references/dispatcher.md) · [Research (Russian)](docs/research/next/README.md) · [Apache-2.0](LICENSE)
 
+Use [shift profiles](skills/autshift/references/shift-profiles.md) to check host capacity and shared Codex limits before opening a chat. Choose `night`, `autonomous` or `hybrid` to leave room for other work.
+
 ## Install with one command
 
 Copy this line and send it **in a Codex chat**.
