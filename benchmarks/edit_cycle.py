@@ -9,7 +9,8 @@ Only the model is simulated. Both test files must pass in both worktrees.
 For paired runs, git_by_command counts direct launches and git_seconds
 includes process startup, waiting and output collection for those commands.
 Add --files 4096 to paired runs for a deterministic 4096-file checkout and
-disjoint checkout, snapshot and source inspection timings.
+disjoint checkout, snapshot and source inspection timings. linked_seconds
+is the validation portion of the two checkouts, not an additional stage.
 """
 
 from contextlib import contextmanager, nullcontext
@@ -76,7 +77,7 @@ def git_command(command):
 
 
 @contextmanager
-def measure_git(stats):
+def measure_git(stats, repo=None):
     """Observe synchronous run calls only inside the paired child, after CLI imports."""
     import subprocess
     from time import perf_counter
@@ -85,9 +86,12 @@ def measure_git(stats):
     counts = stats["git_by_command"] = {}
     durations = stats["git_seconds_by_command"] = {}
     stats["git_seconds"] = 0.0
+    if repo is not None:
+        stats["source_status_seconds"] = stats["linked_status_seconds"] = 0.0
 
     def timed(*args, **kwargs):
-        name = git_command(args[0] if args else kwargs.get("args"))
+        command = args[0] if args else kwargs.get("args")
+        name = git_command(command)
         if name is None:
             return original(*args, **kwargs)
         start = perf_counter()
@@ -98,6 +102,13 @@ def measure_git(stats):
             stats["git_seconds"] += elapsed
             durations[name] = durations.get(name, 0.0) + elapsed
             counts[name] = counts.get(name, 0) + 1
+            if name == "status" and repo is not None:
+                # Both scripts invoke status with an absolute -C path. Do not log paths.
+                require(os.fsdecode(command[1]) == "-C", "expected a status working directory")
+                path = Path(os.fsdecode(command[2]))
+                require(path == repo or (path.parent == repo.parent and path.name.startswith(("as-w-", "as-i-"))),
+                        "unexpected status working directory")
+                stats["source_status_seconds" if path == repo else "linked_status_seconds"] += elapsed
 
     subprocess.run = timed
     try:
@@ -111,32 +122,39 @@ def measure_git(stats):
 
 @contextmanager
 def measure_stages(stats, repo, wt, sources):
-    """Time top-level operations in the synchronous combined cycle only."""
+    """Time top-level operations and the initial clean check inside each checkout."""
     from time import perf_counter
 
-    active = False
+    active = None
     counts = stats["stage_counts"] = {}
     seconds = stats["stage_seconds"] = {}
 
     def observe(func, stage):
         def timed(*args, **kwargs):
             nonlocal active
-            if active or (stage == "source" and args[0] != repo):
+            parent = active
+            if stage == "linked":
+                if parent != "checkout" or kwargs.get("clean") is not True:
+                    return func(*args, **kwargs)
+            elif parent or (stage == "source" and args[0] != repo):
                 return func(*args, **kwargs)
-            active = True
+            active = stage
             start = perf_counter()
             try:
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
             finally:
                 elapsed = perf_counter() - start
-                active = False
+                active = parent
                 seconds[stage] = seconds.get(stage, 0.0) + elapsed
                 counts[stage] = counts.get(stage, 0) + 1
+            if stage == "checkout":
+                require(counts.get("linked") == counts["checkout"], "expected one clean check per checkout")
+            return result
         return timed
 
     # base() can check the source in process. Publication can call
     # git_candidate() directly, and nested source checks belong to their caller.
-    hooks = [(wt, "_checkout", "checkout"), (wt, "snapshot", "snapshot"),
+    hooks = [(wt, "_checkout", "checkout"), (wt, "_linked", "linked"), (wt, "snapshot", "snapshot"),
              (wt, "base", "source"), (sources, "git_candidate", "source")]
     originals = []
     try:
@@ -220,10 +238,12 @@ def invoke(scripts, action, argv, *, paired=False, stages=False):
 
         test_runner.run = timed_checks
         timings = nullcontext()
+        repo = None
         if stages:
             import worktrees
-            timings = measure_stages(stats, root / "source", worktrees, worktrees.sources)
-        with timings, measure_git(stats) if paired else nullcontext():
+            repo = root / "source"
+            timings = measure_stages(stats, repo, worktrees, worktrees.sources)
+        with timings, measure_git(stats, repo) if paired else nullcontext():
             result = cycle.run(cycle.cli(argv))
     else:
         sys.argv = [cli.__file__, *argv]
@@ -373,13 +393,18 @@ def sample(root, scripts, mode, *, paired=False, files=None):
                    git_seconds_by_command=counters[0]["git_seconds_by_command"])
         if files is not None:
             timed, counts = counters[0]["stage_seconds"], counters[0]["stage_counts"]
-            require(counts["checkout"] == 2 and counts["snapshot"] == 1 and counts["source"] > 0
-                    and min(timed.values()) > 0 and sum(timed.values()) <= row["outside_checks_seconds"],
+            # The linked checks are already included in checkout.
+            targeted = timed["checkout"] + timed["snapshot"] + timed["source"]
+            require(counts["checkout"] == counts["linked"] == 2 and counts["snapshot"] == 1 and counts["source"] > 0
+                    and 0 < timed["linked"] <= timed["checkout"]
+                    and min(timed.values()) > 0 and targeted <= row["outside_checks_seconds"],
                     "invalid stage measurements")
             row.update(files=files, checkouts=counts["checkout"], snapshots=counts["snapshot"],
                        source_inspections=counts["source"], checkout_seconds=timed["checkout"],
                        snapshot_seconds=timed["snapshot"], source_seconds=timed["source"],
-                       targeted_seconds=sum(timed.values()))
+                       linked_checks=counts["linked"], linked_seconds=timed["linked"],
+                       source_status_seconds=counters[0]["source_status_seconds"],
+                       linked_status_seconds=counters[0]["linked_status_seconds"], targeted_seconds=targeted)
     return row
 
 

@@ -166,7 +166,7 @@ def _edit_config(root, run):
     return keys, None
 
 
-def _plain_index(data):
+def _plain_index(data, *, mtimes=None):
     """Recognize only checksummed SHA-1 v2 indexes with plain stage-zero files.
 
     https://git-scm.com/docs/gitformat-index. Unknown encodings, flags and
@@ -206,6 +206,8 @@ def _plain_index(data):
         except UnicodeError:
             return None
         files[path] = (b"100644" if mode == 0o100644 else b"100755", oid.hex().encode("ascii"))
+        if mtimes is not None:
+            mtimes[path] = struct.unpack_from(">I", data, pos + 8)[0]
         previous, pos = name, following
     # A cache-tree has no effect on path visibility. Do not use its contents.
     if pos != end and (pos + 8 > end or data[pos:pos + 4] != b"TREE"

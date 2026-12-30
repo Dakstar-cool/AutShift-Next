@@ -62,24 +62,51 @@ class GitMeasurements(unittest.TestCase):
             raise ValueError("failed")
         self.assertIs(subprocess.run, original)
 
+    def test_status_time_is_split_between_source_and_both_worktrees(self):
+        stats = {"git_calls": 4}
+        repo = Path("lab/source").absolute()
+        with patch("time.perf_counter", side_effect=[1, 2, 4, 6, 8, 11, 12, 16]), \
+                patch.object(subprocess, "run"), bench.measure_git(stats, repo):
+            for path in (repo, repo.parent / "as-w-private", repo.parent / "as-i-private"):
+                subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false", "status"])
+            subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"])
+        self.assertEqual(stats["source_status_seconds"], 1)
+        self.assertEqual(stats["linked_status_seconds"], 5)
+        self.assertEqual(stats["git_seconds_by_command"], {"status": 6, "rev-parse": 4})
+        self.assertNotIn("private", json.dumps(stats))
+
     def test_disjoint_stages_include_direct_and_in_process_source_reads(self):
         source = Path("source")
         git = SimpleNamespace(git_candidate=lambda root: root)
         wt = SimpleNamespace(base=lambda root: git.git_candidate(root),
                              snapshot=lambda root: wt.base(root),
-                             _checkout=lambda root: wt.base(root))
-        functions = (wt.base, wt._checkout, wt.snapshot, git.git_candidate)
+                             _linked=lambda root, clean=False: wt.base(root),
+                             _checkout=lambda root: wt._linked(root, clean=True))
+        functions = (wt.base, wt._checkout, wt._linked, wt.snapshot, git.git_candidate)
         stats = {}
-        with patch("time.perf_counter", side_effect=[1, 4, 5, 9, 10, 15, 16, 22]), \
+        with patch("time.perf_counter", side_effect=[1, 2, 3, 4, 5, 9, 10, 15, 16, 22, 23, 24, 26, 28]), \
                 bench.measure_stages(stats, source, wt, git):
             self.assertEqual(wt._checkout(source), source)
             self.assertEqual(wt.snapshot(source), source)
             self.assertEqual(wt.base(source), source)
             self.assertEqual(git.git_candidate(source), source)
             self.assertEqual(wt.base(Path("worker")), Path("worker"))
-        self.assertEqual(stats["stage_counts"], {"checkout": 1, "snapshot": 1, "source": 2})
-        self.assertEqual(stats["stage_seconds"], {"checkout": 3, "snapshot": 4, "source": 11})
-        self.assertEqual((wt.base, wt._checkout, wt.snapshot, git.git_candidate), functions)
+            self.assertEqual(wt._checkout(source), source)
+            # A final clean check during publication is outside either checkout.
+            self.assertEqual(wt._linked(Path("worker"), clean=True), Path("worker"))
+        self.assertEqual(stats["stage_counts"], {"checkout": 2, "linked": 2, "snapshot": 1, "source": 2})
+        self.assertEqual(stats["stage_seconds"], {"checkout": 8, "linked": 3, "snapshot": 4, "source": 11})
+        self.assertEqual((wt.base, wt._checkout, wt._linked, wt.snapshot, git.git_candidate), functions)
+
+    def test_each_checkout_requires_one_clean_linked_check(self):
+        git = SimpleNamespace(git_candidate=lambda root: root)
+        wt = SimpleNamespace(base=lambda root: root, snapshot=lambda root: root,
+                             _linked=lambda **kwargs: None)
+        for flags in ([], [False], [True, True]):
+            wt._checkout = lambda: [wt._linked(clean=flag) for flag in flags]
+            with self.subTest(flags=flags), self.assertRaisesRegex(RuntimeError, "one clean check"), \
+                    bench.measure_stages({}, Path("source"), wt, git):
+                wt._checkout()
 
 
 class CycleBenchmark(unittest.TestCase):

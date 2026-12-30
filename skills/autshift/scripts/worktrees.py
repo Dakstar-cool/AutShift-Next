@@ -243,7 +243,7 @@ def confirm_descendant(repo: Path, ancestor: str, revision: str) -> str:
     return ancestor
 
 
-def _linked(root, target, revision, *, clean=False):
+def _linked(root, target, revision, *, clean=False, prefetch=None):
     """Check both directions of the linked worktree's administrative record."""
     target = _plain(target)
     pointer = _plain(target / ".git")
@@ -269,6 +269,8 @@ def _linked(root, target, revision, *, clean=False):
     if clean or sources.known_detached(target, common_dir, admin, revision):
         # The clean path always asks Git. A dirty worker may reuse only the
         # detached identity checked at creation, with fresh HEAD and pointers.
+        if clean and prefetch is not None:
+            _prefetch_checkout(target, admin, prefetch)
         if clean and sources.git_candidate(target, for_edit=True, linked=(common_dir, admin)) != revision:
             raise ValueError("expected the original detached worktree and revision")
         if (_plain(pointer).read_text(encoding="utf-8").rstrip("\r\n") != link
@@ -352,8 +354,8 @@ def _changes(before, after):
 @_safe
 def create(repo: Path, target: Path, revision: str) -> None:
     root = _source(repo, revision)
-    _manifest(root, revision)
-    _checkout(root, _plain(target), revision)
+    files = _manifest(root, revision)
+    _checkout(root, _plain(target), revision, files)
 
 
 def _checkout_options(root):
@@ -373,13 +375,70 @@ def _checkout_options(root):
     return ("-c", f"checkout.workers={workers}", "-c", "checkout.thresholdForParallelism=1024")
 
 
-def _checkout(root, target, revision):
+def _read_prefix(path):
+    """Warm a small regular file without following links or retaining its data."""
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536
+                or getattr(info, "st_file_attributes", 0) & (
+                    stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_OFFLINE)):
+            return
+        with open(path, "rb", buffering=0) as stream:
+            stream.read(4096)
+    except OSError:
+        pass  # The subsequent Git status is authoritative.
+
+
+def _prefetch_checkout(target, admin, files):
+    """Overlap cold reads for Git's racy timestamps on a fresh parallel checkout."""
+    if sys.platform != "win32" or len(files) < 1024 or target.drive.startswith("\\"):
+        return
+    try:
+        # Only use names from a verified Git tree. Index timestamps are hints
+        # for scheduling reads, never evidence of identical file contents.
+        stamp = (admin / "index").stat().st_mtime_ns // 1_000_000_000
+        mtimes = {}
+        if sources._plain_index(sources._index_bytes(admin), mtimes=mtimes) != files:
+            return
+        names = [name for name, mtime in mtimes.items() if mtime >= stamp][:4096]
+        if len(names) < 64:
+            return
+        validate_paths(names)
+        parents = {target}
+        paths = []
+        for name in names:
+            parent = target
+            *directories, leaf = name.split("/")
+            for part in directories:
+                parent = parent / part
+                if parent not in parents:
+                    info = parent.lstat()
+                    if (not stat.S_ISDIR(info.st_mode)
+                            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        return
+                    parents.add(parent)
+            paths.append(os.fspath(parent / leaf))
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = min(8, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(_read_prefix, paths):
+                    pass
+    except (OSError, RuntimeError, ValueError):
+        # A failed hint cannot approve a checkout or bypass Git's checks.
+        return
+
+
+def _checkout(root, target, revision, files=None):
     """Create the detached checkout after validating the source and its immutable tree."""
     if target.is_relative_to(root) or os.path.lexists(target):
         raise ValueError("expected a new worktree outside the source checkout")
     target.mkdir(parents=True, exist_ok=False)
-    _git(root, *_checkout_options(root), "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
-    _linked(root, target, revision, clean=True)
+    options = _checkout_options(root)
+    _git(root, *options, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
+    _linked(root, target, revision, clean=True, prefetch=files if options else None)
 
 
 def _commit(root, target, revision, before, allowed, message):
@@ -601,7 +660,8 @@ def integrate(repo: Path, target: Path, revision: str, commits: list[str], *, re
     before, allowed = _manifest(root, revision), set()
     trees = _direct_children(root, revision, ordered)
     for tree in trees:
-        changed = _changes(before, _manifest(root, tree))
+        after = _manifest(root, tree)
+        changed = _changes(before, after)
         allowed.update(validate_paths(sorted(changed)))
     # Revalidate the live checkout immediately before worktree creation. Only
     # the manifest of the exact source object can be reused across Git calls.
@@ -613,10 +673,10 @@ def integrate(repo: Path, target: Path, revision: str, commits: list[str], *, re
         if target.is_relative_to(root) or os.path.lexists(target):
             raise ValueError("expected a new worktree outside the source checkout")
         candidate = _id_at(root, "commit-tree", trees[0], "-p", revision, "-m", message)
-        _checkout(root, _plain(target), candidate)
+        _checkout(root, _plain(target), candidate, after)
         _source(root, revision)
         return candidate
-    _checkout(root, _plain(target), revision)
+    _checkout(root, _plain(target), revision, before)
     _git(target, "cherry-pick", "--no-commit", "--no-gpg-sign", "--no-walk=unsorted", *ordered)
     return _commit(root, target, revision, before, allowed, message)["commit"]
 

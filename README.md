@@ -134,6 +134,8 @@ Within a cycle the coordinator reuses separate SQLite connections for reads and 
 
 For larger trees, Git can populate each detached worktree with up to four workers. The coordinator can verify an ordinary v2 index in process and still walks every worker file before staging. Add `--files 4096` to the paired benchmark to time both checkouts, the snapshot and independent source inspections separately.
 
+On Windows a fresh parallel checkout can read small, recently written files concurrently before Git checks the entire worktree. The paired benchmark includes this work in `linked_seconds` for both the worker and integration checkouts.
+
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 
 The [live trial](docs/parallel.ru.md) follows two chats fixing JSON number overflow and inconsistent GPU readings through to a [combined commit](https://github.com/Dakstar-cool/AutShift-Next/commit/489f6ce597322e66134ea7f0fb861287038fa9ac). The [Windows reproduction script](tests/live_parallel.py) requires a full local clone and explicit opt-in for real turns.
