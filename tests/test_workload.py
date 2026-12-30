@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify resource observations, admission predictions and activity feedback."""
 
-from contextlib import nullcontext
 import os
 from pathlib import Path
 import sqlite3
@@ -20,7 +19,6 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import ledger
     import operations
     import scheduling
-    import shift_budget
     import shift_control
     import workload
 

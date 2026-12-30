@@ -155,6 +155,7 @@ class Budget:
             else:
                 gate = None
             return dict(data, sampled_at=at, gate=gate, refresh_due=stale or self._model_refresh_due,
+                        reserve_accuracy=self._history.accuracy(),
                         percentage_points_per_hour=None if stale else self._rate,
                         forecast=quota_forecast.empty("stale") if stale else self._forecast.copy())
 

@@ -20,8 +20,40 @@ class History:
     def __init__(self):
         self._points = deque(maxlen=256)
         self._windows = ()
+        self._target = None
+        self._errors = deque(maxlen=31)
+
+    def accuracy(self):
+        """Bound the timing error by the last two samples bracketing the crossing."""
+        count = len(self._errors)
+        if not count:
+            return dict(scored=0, min_mae_seconds=None, max_mae_seconds=None)
+        return dict(scored=count, min_mae_seconds=round(sum(x for x, _ in self._errors) / count, 3),
+                    max_mae_seconds=round(sum(y for _, y in self._errors) / count, 3))
 
     def observe(self, data, requested, now, reserve):
+        previous = self._target
+        self._target = None
+        rate, forecast = self._estimate(data, requested, now, reserve)
+        rows = data.get("windows") or []
+        if data.get("known") and rows and all(w["resets_at"] and w["resets_at"] > now for w in rows):
+            identity = sorted((w["duration_mins"] or 0, w["resets_at"], w["remaining_percent"])
+                              for w in rows)
+            left = data["remaining_percent"]
+            if previous and left <= reserve:
+                before, predicted, old, when, margin = previous
+                if (margin == reserve and 0 < requested - before <= _MAX_GAP and 0 <= now - when <= _MAX_GAP
+                        and len(old) == len(identity)
+                        and all(p[:2] == n[:2] and p[2] >= n[2] for p, n in zip(old, identity))):
+                    # The true crossing was somewhere in [before, requested].
+                    self._errors.append((max(0, predicted - requested, before - predicted),
+                                         max(abs(predicted - before), abs(predicted - requested))))
+            eta = forecast["reserve_seconds"]
+            if eta and left > reserve:
+                self._target = (requested, requested + eta, identity, now, reserve)
+        return rate, forecast
+
+    def _estimate(self, data, requested, now, reserve):
         """Return the historical minimum-balance rate and a per-window forecast.
 
         Time estimates are relative to the observation. A change to any window,

@@ -87,6 +87,7 @@ def _card(title, value, note, pairs, bar=""):
 def _cards(cap, forecasts, resources):
     host = cap.get("host") or {}
     account = cap.get("account") or {}
+    accuracy = account.get("reserve_accuracy") or {}
     forecast = account.get("forecast") or {}
     effective = cap.get("effective") or cap
     activity = cap.get("activity") or {}
@@ -127,6 +128,9 @@ def _cards(cap, forecasts, resources):
                 ("Резерв", _fmt(reserve, "%")),
                 ("До резерва", _duration(forecast.get("reserve_seconds"))),
                 ("До исчерпания", _duration(forecast.get("exhaustion_seconds"))),
+                ("Ошибка срока резерва", (
+                    _duration(accuracy.get("min_mae_seconds")) + " – " + _duration(accuracy.get("max_mae_seconds"))
+                    if accuracy.get("scored") else "—")),
                 ("Замеры", _fmt(forecast.get("samples")))], _bar(left)),
         _card("Ошибка прогноза", _duration(forecasts.get("mae_seconds")), "Среднее абсолютное отклонение", [
             ("Сверено по времени", _fmt(forecasts.get("scored"))),

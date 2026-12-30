@@ -42,6 +42,18 @@ class QuotaTests(unittest.TestCase):
 
 
 class ForecastTests(QuotaTests):
+    def test_reserve_error_bounds_require_a_crossing_in_the_same_window(self):
+        self.record(account(24))
+        self.assertEqual(self.record(account(22), 60)["reserve_seconds"], 60)
+        self.record(account(19), 100)
+        # Predicted t=120, true crossing in [60,100]. Error is between 20 and 60 s.
+        self.assertEqual(self.budget.account()["reserve_accuracy"],
+                         dict(scored=1, min_mae_seconds=20, max_mae_seconds=60))
+        self.record(account(24, reset=13000), 120)
+        self.record(account(22, reset=13000), 180)
+        self.record(account(19, reset=14000), 220)
+        self.assertEqual(self.budget.account()["reserve_accuracy"]["scored"], 1)
+
     def test_linear_projection_never_opens_or_closes_gate(self):
         self.assertEqual(self.budget.account()["forecast"]["reason"], "unmeasured")
         self.assertEqual(self.record(account(80))["reason"], "insufficient_history")
