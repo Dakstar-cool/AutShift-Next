@@ -36,7 +36,7 @@ def fixture(root):
                         "        self.assertEqual(total(values), expected)\n")
             dest = root / path
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(body, encoding="utf-8")
+            dest.write_bytes(body.encode())
     (root / "suite.json").write_text(json.dumps(dict(name="PublicDemo", tasks=tasks)), encoding="utf-8")
     return trials.trial_suite.load(root)
 

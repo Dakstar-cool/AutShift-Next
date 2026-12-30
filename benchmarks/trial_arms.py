@@ -79,6 +79,7 @@ def plain(repo, suite, args, row, deadline):
     """One checkout, one direct fresh process per task, no broker, queue, worktrees or repairs."""
     changes, samples, passed = {}, [], []
     ready = time.perf_counter()
+    row["settings"] = dict(jobs=1, codex_reserve_percent=50)
     row["wait_s"] = 0
 
     def before_turn(client):
@@ -199,6 +200,8 @@ def shift(repo, suite, args, row, deadline):
             passed.append(task)
     row["usage"] = trial_meter.usage(samples)
     row["wait_s"] = wait_time(schedules, ready)
+    if state["recovery_needed"] or any(j["state"] == "uncertain" for j in state["jobs"]):
+        raise RuntimeError("unconfirmed shift operation")
     if completed["exit_reason"] != "empty":
         reasons = {s for j in state["jobs"] for s in (j.get("decision") or {}).get("reasons", [])}
         row["status"] = "quota" if any(r.startswith("codex_") for r in reasons) else "blocked"

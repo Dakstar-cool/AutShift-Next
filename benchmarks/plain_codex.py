@@ -29,7 +29,7 @@ def _transport():
 
 
 class _Client(_transport()):
-    """Include startup, catalog pagination and turn submission in one time budget."""
+    """Bound startup and catalog pagination, then give the turn its own time budget."""
 
     def __init__(self, process, deadline):
         self.deadline = deadline
@@ -198,9 +198,10 @@ def run(codex: Path, cwd: Path, prompt: str, model: str, effort: str, timeout: i
                     checking = False
                 thread = client.open(str(root), model=chosen, writable=True)
                 turn = client.start(thread, prompt, effort=effort, collect_usage=True)
-                # The protocol reserves at most five seconds for timeout/interrupt.
-                client.deadline = deadline + 5
-                result = client.wait(thread, turn, _left(deadline))
+                # Match dispatcher.execute: the turn gets the configured timeout
+                # after submission. Startup still counts toward the arm deadline.
+                client.deadline = time.monotonic() + timeout + 5
+                result = client.wait(thread, turn, timeout)
                 if result.get("timed_out"):
                     raise TimeoutError("late Codex completion")
                 return {"status": result["status"], "usage": client.usage(thread, turn)}

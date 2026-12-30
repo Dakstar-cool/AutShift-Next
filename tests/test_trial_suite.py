@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import ModuleType
 import unittest
 from unittest.mock import patch
 
@@ -15,9 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT / "skills/autshift/scripts"), str(ROOT / "benchmarks"), *sys.path]):
     import trial_suite as corpus
-    # plain_file never samples the host. Keep psutil optional for these unit tests.
-    with patch.dict(sys.modules, {"trial_meter": ModuleType("trial_meter")}):
-        import trial_arms as arms
+    import trial_arms as arms
 
 
 def outcome(passed, count=1):
@@ -171,6 +168,16 @@ class GateTests(Fixture):
             with self.subTest(result=result), self.assertRaises(RuntimeError):
                 corpus.calibrate(self.suite)
 
+    def test_candidate_cannot_replace_checks_or_escape_materialization(self):
+        task = self.suite.tasks[0]
+        with patch.object(corpus, "materialize") as write:
+            for change in ({task.check: b"replaced"}, {task.tests()[1]: b"replaced"},
+                           {"../escape.py": b"unexpected"}, {task.file: "text"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    corpus.evaluate(self.suite, change, (task,))
+            write.assert_not_called()
+        self.checks.assert_not_called()
+
     def test_each_gate_sees_fresh_files_and_the_joint_result(self):
         roots = set()
 
@@ -194,6 +201,7 @@ class GateTests(Fixture):
 
     def test_audit_failure_regression_and_count_drift_fail_only_the_affected_task(self):
         for key, result, regressions in (("audit", outcome(False, 2), 0),
+                                         ("audit", outcome(False, 2) | {"reason": "test_error"}, 0),
                                          ("regression", outcome(False, 3), 1),
                                          ("visible", outcome(True, 2), 0)):
             with self.subTest(key=key):

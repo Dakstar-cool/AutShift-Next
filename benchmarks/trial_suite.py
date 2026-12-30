@@ -95,7 +95,7 @@ def checks(root, names, cpu=100, memory=2048):
     return test_runner.run(root, names, cpu, memory, 45)
 
 
-def evaluate(suite, changes, tasks):
+def evaluate(suite, changes, tasks, *, candidate=False):
     """Run each frozen check independently against the joint result, away from the editor."""
     if not set(changes) <= {t.file for t in suite.tasks} or not all(isinstance(v, bytes) for v in changes.values()):
         raise ValueError("unapproved changes")
@@ -112,7 +112,11 @@ def evaluate(suite, changes, tasks):
                 group[key] = outcome
                 if (outcome["reason"] not in ("passed", "test_failed") or not outcome["count"]
                         or outcome["skipped"]):
-                    raise RuntimeError(f"inconclusive {key} for {task.id}: {outcome['reason']}")
+                    if not candidate or outcome["reason"] in ("runner_error", "missing", "unsafe_path"):
+                        raise RuntimeError(f"inconclusive {key} for {task.id}: {outcome['reason']}")
+                    # A submitted implementation may raise instead of failing
+                    # an assertion. Reject it without discarding the other tasks.
+                    group[key] = dict(outcome, passed=False)
     return results
 
 
@@ -129,7 +133,9 @@ def calibrate(suite):
 
 
 def accept(suite, changes, tasks, counts, row):
-    outcomes = evaluate(suite, changes, tasks)
+    if set(changes) != {t.file for t in tasks}:
+        raise ValueError("integrated tasks do not match changes")
+    outcomes = evaluate(suite, changes, tasks, candidate=True)
     row["checks"] = outcomes
     for task in tasks:
         group = outcomes[task.id]

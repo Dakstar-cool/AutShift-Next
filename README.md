@@ -13,6 +13,8 @@ This development fork of [AutShift](https://github.com/Dakstar-cool/AutShift) pr
 
 Use [shift profiles](skills/autshift/references/shift-profiles.md) to check host capacity and shared Codex limits before opening a chat. Choose `night`, `autonomous` or `hybrid` to leave room for other work. Coordinate multiple queues, reduce CPU when the user returns and view resource forecasts in the [offline dashboard](skills/autshift/references/shift-profiles.md#forecasts-and-dashboard).
 
+The [comparison harness](benchmarks/shift_trials.py) runs the three profiles and sequential Codex on a fixed Python task set. It checks each result against held-out cases, rotates run order and reports paired changes. [Trial instructions in Russian](docs/trials.ru.md) cover the private corpus format, quotas and interpretation. Hosted CI uses synthetic tasks and simulated turns.
+
 ## Install with one command
 
 Copy this line and send it **in a Codex chat**.

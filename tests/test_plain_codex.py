@@ -185,6 +185,16 @@ class PlainTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
+    def test_real_private_process_and_byte_streams_without_codex(self):
+        # Exercise the native process and cleanup path on each hosted OS.
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [sys.executable, "-I", "-B", "-c",
+                    "import sys; print(sys.stdin.readline().strip(), flush=True)"]
+            with plain._process(argv, Path(tmp).resolve()) as proc:
+                proc.stdin.write(b"ready\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.stdout.readline().strip(), b"ready")
+
     @unittest.skipUnless(os.name == "posix", "POSIX process groups")
     def test_timeout_stops_the_group_before_closing_pipes(self):
         with patch.object(plain.subprocess, "Popen") as start, patch.object(plain.os, "killpg") as kill:

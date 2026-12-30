@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills/autshift/scripts"
@@ -67,7 +68,8 @@ def probe(repo, args):
 
 
 def measure(arm, number, suite, args, counts, expected_base, simulated):
-    row = dict(arm=arm, round=number, status="ok", attempts=0, failures=0, regressions=0,
+    row = dict(arm=arm, round=number, started_utc=datetime.now(timezone.utc).isoformat(),
+               status="ok", attempts=0, failures=0, regressions=0,
                interventions=0, human_minutes=None, accepted=[], usage=None, wait_s=None,
                quota_min_pct=None, wall_s=0, checks={})
     with tempfile.TemporaryDirectory(prefix="trial-") as tmp:
@@ -95,11 +97,11 @@ def measure(arm, number, suite, args, counts, expected_base, simulated):
                 row["error_type"] = type(exc).__name__
                 row["usage"] = None
         row.update(meter.metrics())
-        row["failures"] = max(0, row["attempts"] - len(row["accepted"]))
         if meter.wall > args.budget_s:
             row["status"] = "timeout"
             row["late"] = row["accepted"]
             row["accepted"] = []
+        row["failures"] = max(0, row["attempts"] - len(row["accepted"]))
         if row["status"] == "ok" and len(row["accepted"]) != len(suite.tasks):
             row["status"] = "failed"
         after = probe(repo, args)
@@ -137,6 +139,7 @@ def compare(args, suite, *, simulated=False):
                 tasks=[t.id for t in suite.tasks], rounds=args.rounds, budget_s=args.budget_s,
                 timeout_s=args.timeout, fingerprint=suite.fingerprint, code_sha256=code_digest(),
                 os=platform.system(), arch=platform.machine(), python=platform.python_version(),
+                limit_mode="portable" if args.portable else "windows_job",
                 runs=[], complete=False, calibration=trial_suite.calibrate(suite))
     save(out, data)
     for index in range(args.rounds):
@@ -146,7 +149,8 @@ def compare(args, suite, *, simulated=False):
                           data["runs"][0]["base"] if data["runs"] else None, simulated)
             data["runs"].append(row)
             # Never repeat an ambiguous turn or work through unknown/depleted quota.
-            if row["status"] == "quota" or row.get("hold") or row.get("error_type"):
+            more = len(data["runs"]) < args.rounds * len(ORDER[0])
+            if row["status"] == "quota" or (more and row.get("hold")) or row.get("error_type"):
                 data["stop"] = "quota" if row["status"] == "quota" or row.get("hold") else "exception"
                 save(out, data)
                 return data
@@ -165,6 +169,8 @@ def main():
     if args.calibrate_only:
         print(json.dumps(dict(fingerprint=suite.fingerprint, checks=trial_suite.calibrate(suite))))
         return 0
+    if dispatcher.operations.resources.psutil is None:
+        raise RuntimeError("live comparisons require psutil in the active interpreter")
     data = compare(args, suite)
     print("report", args.output.resolve() / "comparison.ru.md")
     if not data["complete"]:
