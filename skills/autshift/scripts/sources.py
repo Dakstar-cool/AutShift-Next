@@ -294,6 +294,11 @@ def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
             if inputs != _head_inputs(snapshot, before):
                 raise ValueError("Git HEAD changed during inspection")
             heads[root] = inputs
+            if (linked is None and snapshot[0] == snapshot[2] == root / ".git"
+                    and len(before) == 40):
+                # Bind the index to the very same HEAD that passed Git status.
+                # This proof alone says nothing about subsequent file changes.
+                _INSPECTIONS.get()["source"] = (root, inputs, index)
             if (linked == (snapshot[0], snapshot[2])
                     and inputs[2] == before.encode("ascii") + b"\n"):
                 _INSPECTIONS.get().setdefault("detached", {})[root] = inputs

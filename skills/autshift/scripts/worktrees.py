@@ -129,14 +129,108 @@ def _check_config(root):
         raise ValueError("external Git filters or merge drivers are unsupported")
 
 
+def _matches_files(root, files, directories):
+    """Match the whole plain checkout to Git's tree. Never open extra files."""
+    import hashlib
+
+    pending = [root]
+    budget = 1 << 20
+    seen = 0
+    while pending:
+        parent = pending.pop()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if parent == root and entry.name == ".git":
+                    continue
+                path = Path(entry.path)
+                name = path.relative_to(root).as_posix()
+                # DirEntry.stat reports a zero link count on Windows.
+                info = path.lstat()
+                if (entry.name.casefold() in (".git", ".gitattributes", ".gitmodules")
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    return False
+                if stat.S_ISDIR(info.st_mode):
+                    if name not in directories:
+                        return False
+                    pending.append(path)
+                    continue
+                if (name not in files or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1 or info.st_size > budget):
+                    return False
+                mode, oid = files[name]
+                if (mode == b"100755") != bool(info.st_mode & stat.S_IXUSR):
+                    return False
+                data = sources._small_file(path, info.st_size)
+                if data is None or len(data) != info.st_size:
+                    return False
+                digest = hashlib.sha1(b"blob %d\0" % len(data), usedforsecurity=False)
+                digest.update(data)
+                if digest.hexdigest().encode("ascii") != oid:
+                    return False
+                budget -= len(data)
+                seen += 1
+    return seen == len(files)
+
+
+def _small_source(root):
+    """Revalidate a previously clean main checkout against its immutable Git manifest."""
+    cache = sources._INSPECTIONS.get()
+    saved = cache and cache.get("source")
+    if not saved or saved[0] != root:
+        return None
+    _, inputs, index = saved
+    snapshot, revision = inputs[:2]
+    common = root / ".git"
+    files = _MANIFESTS.get().get((root, revision))
+    directories = cache.get("directories", {}).get((root, revision))
+    if (files is None or directories is None or len(files) > 128 or len(directories) > 32
+            or b"attributesfile" in snapshot[1].lower()):
+        return None
+
+    def current():
+        return (sources._config_snapshot(root) == snapshot and sources._index_bytes(common) == index
+                and sources._head_inputs(snapshot, revision) == inputs)
+
+    try:
+        # No inspection shortcut on redirected or missing repository metadata.
+        for directory in (common, common / "refs", common / "objects"):
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+        for marker in ("info/attributes", "objects/info/alternates"):
+            try:
+                (common / marker).lstat()
+            except FileNotFoundError:
+                continue
+            return None
+        if not current():
+            return None
+        commit = _loose_object(common, revision, b"commit")
+        if commit is None:
+            return None
+        tree, _ = _commit_fields(commit)
+        for oid in (tree, *directories.values()):
+            if _loose_object(common, oid, b"tree") is None:
+                return None
+        if not _matches_files(root, files, directories):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    if not current():
+        raise ValueError("Git HEAD, index or configuration changed during inspection")
+    return revision
+
+
 @_safe
 def base(repo: Path) -> str:
-    return sources.git_candidate(_plain(repo), for_edit=True)
-
-
-def _source(repo, revision):
     root = _plain(repo)
-    if _oid(revision) != base(root):
+    return _small_source(root) or sources.git_candidate(root, for_edit=True)
+
+
+def _source(repo, revision, *, full=False):
+    root = _plain(repo)
+    if _oid(revision) != (sources.git_candidate(root, for_edit=True) if full else base(root)):
         raise ValueError("source revision has changed")
     return root
 
@@ -193,21 +287,28 @@ def _linked(root, target, revision, *, clean=False):
 
 def _manifest(root, tree=None):
     """Compare exact modes, paths and objects, including special index flags."""
-    # Full content IDs only. Always read live indexes, status, HEAD and refs.
+    # Full content IDs only. The index is always read directly from Git.
     cache = _MANIFESTS.get() if tree else None
     if tree is not None:
         _oid(tree)
     if cache is not None and (root, tree) in cache:
         return cache[root, tree]
-    output = (_git(root, "ls-tree", "-r", "-z", tree, "--") if tree else
+    # Only the main source needs directory IDs to verify tree availability.
+    state = sources._INSPECTIONS.get()
+    saved = state and state.get("source")
+    include_dirs = bool(cache is not None and saved and saved[0] == root and saved[1][1] == tree)
+    output = (_git(root, "ls-tree", "-rt" if include_dirs else "-r", "-z", tree, "--") if tree else
               _git(root, "ls-files", "-v", "--stage", "-z"))
-    files = {}
+    files, directories = {}, {}
     for row in output.split(b"\0"):
         if not row:
             continue
         meta, name = row.split(b"\t", 1)
         if tree:
-            mode, _, oid = meta.split()
+            mode, kind, oid = meta.split()
+            if mode == b"040000" and kind == b"tree":
+                directories[name.decode("utf-8")] = _oid(oid.decode("ascii"))
+                continue
         else:
             tag, mode, oid, stage = meta.split()
             if (tag, stage) != (b"H", b"0"):
@@ -217,6 +318,8 @@ def _manifest(root, tree=None):
         files[name.decode("utf-8")] = (mode, oid)
     if cache is not None and len(cache) < 3 and len(output) <= 2**20:
         cache[root, tree] = files = MappingProxyType(files)
+        if include_dirs:
+            state.setdefault("directories", {})[root, tree] = directories
     return files
 
 
@@ -297,9 +400,75 @@ def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
     return _commit(root, target, revision, before, changed, "AutShift worker snapshot")
 
 
+def _loose_object(common, oid, kind):
+    """Verify one small object. Caller must establish the repository layout."""
+    if kind not in (b"commit", b"tree") or len(_oid(oid)) != 40:
+        return None
+    # Never retain an object across calls. A repack or larger object should
+    # use Git's normal object database lookup.
+    limit = 65536
+    obj = common / "objects" / oid[:2] / oid[2:]
+    try:
+        import hashlib
+        import zlib
+
+        if obj.resolve(strict=True) != obj or obj.lstat().st_nlink != 1:
+            return None
+        compressed = sources._small_file(obj, limit)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+    if compressed is None:
+        return None
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(compressed, limit + 1)
+    except zlib.error:
+        raise ValueError("invalid loose Git object") from None
+    if len(raw) > limit:
+        return None
+    header, separator, body = raw.partition(b"\0")
+    if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or not separator or header != b"%s %d" % (kind, len(body))
+            or hashlib.sha1(raw, usedforsecurity=False).hexdigest() != oid):
+        raise ValueError("invalid loose Git object identity")
+    return body
+
+
+def _loose_commit(root, oid):
+    """Read one local commit in a verified files-backend checkout."""
+    cache = sources._INSPECTIONS.get()
+    if not cache or "verified" not in cache:
+        return None
+    common = root / ".git"
+    snapshot = sources._config_snapshot(root)
+    if snapshot != (*cache["verified"], common):
+        return None
+    try:
+        head = sources._small_file(common / "HEAD", 256)
+        if (not re.fullmatch(rb"(?:ref: refs/heads/[a-zA-Z0-9_-]{1,128}|[0-9a-f]{40})\n", head or b"")
+                or not (common / "refs").is_dir()):
+            return None
+    except OSError:
+        return None
+    body = _loose_object(common, oid.decode("ascii"), b"commit")
+    return body if sources._config_snapshot(root) == snapshot else None
+
+
+def _commit_fields(body):
+    if not body.startswith(b"tree "):
+        raise ValueError("invalid commit object")
+    fields = body.partition(b"\n\n")[0].split(b"\n")
+    tree = _oid(fields[0][5:].decode("ascii"))
+    return tree, [line[7:] for line in fields if line.startswith(b"parent ")]
+
+
 def _commit_info(root, commits):
     """Batch raw immutable objects, without history rewriting by shallow boundaries or grafts."""
     oids = [_oid(commit).encode("ascii") for commit in commits]
+    if len(oids) == 1:
+        body = _loose_commit(root, oids[0])
+        if body is not None:
+            return [_commit_fields(body)]
     stream = BytesIO(_git(root, "cat-file", "--batch", data=b"\n".join(oids) + b"\n"))
     result = []
     for oid in oids:
@@ -309,11 +478,9 @@ def _commit_info(root, commits):
         # A message can contain arbitrary newlines and apparent object headers.
         size = int(header[2])
         body = stream.read(size)
-        if len(body) != size or stream.read(1) != b"\n" or not body.startswith(b"tree "):
+        if len(body) != size or stream.read(1) != b"\n":
             raise ValueError("invalid commit object")
-        fields = body.partition(b"\n\n")[0].split(b"\n")
-        tree = _oid(fields[0][5:].decode("ascii"))
-        result.append((tree, [line[7:] for line in fields if line.startswith(b"parent ")]))
+        result.append(_commit_fields(body))
     if stream.read(1):
         raise ValueError("unexpected additional Git object")
     return result
@@ -514,7 +681,8 @@ def branch_head(repo: Path, branch: str) -> str | None:
 @_safe
 def publish(repo: Path, target: Path, revision: str, commit: str, branch: str) -> str:
     ref = _ref(branch)
-    root = _source(repo, revision)
+    # Always do a full Git inspection of the source before publication.
+    root = _source(repo, revision, full=True)
     _linked(root, target, _oid(commit))
     _direct_children(root, revision, [commit])
     if branch_exists(root, branch):
