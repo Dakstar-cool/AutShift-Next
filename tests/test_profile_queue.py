@@ -74,6 +74,32 @@ class ProfileQueueTests(unittest.TestCase):
         self.assertEqual(schedule["operations"], [])
         self.assertEqual(schedule["skips"], 0)
 
+    def test_contended_shared_budget_frees_single_slot_for_local_tests(self):
+        with ledger.session(self.args.db) as db:
+            self.saved(db)
+            self.args.jobs = 1
+            self.args._budget.pool = SimpleNamespace(acquire=lambda *a, **k: "shared_busy")
+            queue.submit(db, "review", 1, "review", None, "brief")
+            self.assertTrue(self.take(db)["checks_only"])
+            self.assert_deferred(db, "review", "shared_busy")
+
+    def test_wait_for_reset_cannot_park_local_checks_under_memory_pressure(self):
+        import shift_control
+        import time
+        with ledger.session(self.args.db) as db:
+            self.saved(db)
+            queue.submit(db, "review", 1, "review", None, "brief")
+            self.args.memory_mib = 256
+            data = {"rateLimits": {"primary": {"usedPercent": 95, "resetsAt": int(time.time()) + 360}}}
+            client = SimpleNamespace(_rpc=lambda *a, **k: data)
+            self.args._budget.after_turn(client, {"status": "completed"})
+            self.assertIsNone(self.take(db))
+            reset = shift_control.ResetWait(600)
+            reset.defer(db, self.args._budget)
+            self.assertIsNone(reset.until)
+            self.args.memory_mib = 3072
+            self.assertTrue(self.take(db)["checks_only"])
+
     def test_account_reserve_blocks_new_turns_but_allows_saved_build_tests(self):
         with ledger.session(self.args.db) as db:
             self.saved(db)

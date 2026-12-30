@@ -263,7 +263,7 @@ class Budget:
     def publish(self, *, force=False):
         if not force and time.monotonic() >= self._next_write:
             self.control.update()
-        self.registry.tick(self.control.effective()["cpu_percent"] / self.args.cpu_percent)
+        self.registry.tick(self.control.effective()["cpu_percent"])
         if not force and time.monotonic() < self._next_write:
             return
         report = self.report()

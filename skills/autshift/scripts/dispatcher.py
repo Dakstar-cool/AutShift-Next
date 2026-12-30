@@ -364,7 +364,8 @@ def execute(args, work):
         starting = time.perf_counter_ns()
         with (nullcontext(shared) if shared else worker_reuse.Workers(worker)) as workers, \
                 workers.acquire(launch_args, reusable=reusable) as lease, \
-                workload.attach(lease.proc, args.cpu_percent, chat=True):
+                (workload.attach(lease.proc, args.cpu_percent, chat=True)
+                 if getattr(args, "_budget", None) else nullcontext()):
             proc, client = lease.proc, lease.client
             stage = "model"
             level = work.get("effort")

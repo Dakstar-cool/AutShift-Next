@@ -48,17 +48,26 @@ class ObservationTests(unittest.TestCase):
 
         def execute(args, work):
             with workload.attach(proc, 60, chat=True):
-                registry.tick(0.5)
+                registry.tick(30)
                 self.assertEqual(registry.report()["run"]["live_cpu_percent"], 30)
-                registry.tick(1)
+                registry.tick(60)
                 self.assertEqual(registry.report()["run"]["live_cpu_percent"], 60)
                 proc.set_cpu_percent.side_effect = OSError("readback")
-                registry.tick(0.25)
+                registry.tick(15)
                 self.assertEqual(registry.report()["run"]["cpu_adjustment"], "failed")
         registry.run(execute, args, {"attempt": "run"})
         self.assertEqual(registry.report(), {})
-        registry.tick(1)
+        registry.tick(60)
         self.assertEqual([c.args[0] for c in proc.set_cpu_percent.call_args_list], [30, 60, 15])
+
+    def test_mixed_admission_periods_cannot_exceed_new_total(self):
+        registry = workload.Registry()
+        a = registry._live["a"] = workload.Observation(30)
+        b = registry._live["b"] = workload.Observation(55)
+        registry.tick(30)
+        self.assertEqual(a.current_cpu + b.current_cpu, 30)
+        registry.tick(85)
+        self.assertEqual((a.current_cpu, b.current_cpu), (30, 55))
 
     def test_pool_permit_released_even_when_worker_aborts(self):
         pool = Mock()
@@ -79,7 +88,7 @@ class ObservationTests(unittest.TestCase):
                     [exe, "-I", "-B", "-c", "import sys; print('ok',flush=True); sys.stdin.buffer.read()"],
                     Path.cwd(), 50, 256) as proc:
                 self.assertEqual(proc.stdout.readline().strip(), b"ok")
-                registry.tick(1)
+                registry.tick(50)
                 self.assertGreater(registry.report()["tests"]["rss_peak_mib"], 0)
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=15), 0)

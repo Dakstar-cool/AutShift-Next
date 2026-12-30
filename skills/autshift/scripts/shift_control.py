@@ -138,16 +138,23 @@ class ResetWait:
             return
         report = budget.account()
         times = []
-        rows = store.db.execute("""SELECT j.model,p.decision FROM dispatch_jobs j JOIN dispatch_policy p
-            ON j.attempt=p.attempt WHERE j.state='queued' AND p.paused=0""")
+        # Local checks, CPU waits and peer reservations can clear before an account
+        # reset. Keep polling them normally rather than parking the entire queue.
+        rows = store.db.execute("""SELECT j.model,p.decision FROM dispatch_jobs j
+            LEFT JOIN dispatch_policy p ON j.attempt=p.attempt LEFT JOIN edits e ON e.attempt=j.attempt
+            WHERE (j.state='queued' OR e.stage='waiting') AND coalesce(p.paused,0)=0""")
         for model, decision in rows:
             reasons = json.loads(decision)["reasons"] if decision else []
             if any(reason in ("codex_model_reserve", "codex_model_denied") for reason in reasons):
                 if reset := budget.model_recheck_at(model):
                     times.append(reset)
-            elif any(reason in ("codex_reserve", "codex_denied", "shared_reserve") for reason in reasons):
+                else:
+                    return
+            elif any(reason in ("codex_reserve", "codex_denied") for reason in reasons):
                 times.extend(w["resets_at"] for w in report["windows"] if w["resets_at"] is not None
                              and w["remaining_percent"] == report["remaining_percent"])
+            elif "edits_disabled" not in reasons:
+                return
         now, wall = time.monotonic(), time.time()
         target = min((t for t in times if t > wall), default=None)
         if target is None:

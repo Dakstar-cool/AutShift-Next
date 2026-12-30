@@ -216,9 +216,21 @@ def next_operation(store, args, readings):
     if budget:
         estimates = {sig: workload.estimate(store, sig) for sig in set(signatures.values())}
         peaks = {key: estimates[sig] for key, sig in signatures.items()}
-    choices = scheduling.decide(store.plan | {"tasks": tasks}, waiting, active, readings, **limits,
-                                memory_mib=args.memory_mib, cpus=cpus, preferences=peaks,
-                                check_jobs=min(limits["jobs"], args.check_jobs))
+    # A refused shared permit must not occupy the only local slot. Re-rank
+    # without that candidate before persisting any decisions or starting a job.
+    while True:
+        choices = scheduling.decide(store.plan | {"tasks": tasks}, waiting, active, readings, **limits,
+                                    memory_mib=args.memory_mib, cpus=cpus, preferences=peaks,
+                                    check_jobs=min(limits["jobs"], args.check_jobs))
+        first = next((r["attempt"] for r in choices if r["decision"] == "start"), None)
+        if not budget or not budget.pool or first is None or kinds[first] not in ("review", "edit"):
+            break
+        reason = budget.pool.acquire(first, account["remaining_percent"],
+                                     serial=first in serial or account["gate"] == "codex_serial")
+        if not reason:
+            break
+        blocked[first] = reason
+        waiting = [r for r in waiting if r["attempt"] != first]
     choices.extend({"attempt": key, "decision": "wait", "reasons": [reason]}
                    for key, reason in blocked.items())
     started = stamp()
@@ -231,12 +243,6 @@ def next_operation(store, args, readings):
         decision["phase"] = predictions[key]["phase"]
         if budget:
             decision["resources"] = peaks[key]
-            if (budget.pool and decision["decision"] == "start" and chosen is None
-                    and kinds[key] in ("review", "edit")):
-                reason = budget.pool.acquire(key, account["remaining_percent"],
-                                             serial=key in serial or account["gate"] == "codex_serial")
-                if reason:
-                    decision.update(decision="wait", reasons=[reason], cpu_percent=0, memory_mib=0)
         if decision["decision"] == "start":
             if chosen is None:
                 chosen = decision

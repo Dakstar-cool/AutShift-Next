@@ -70,7 +70,6 @@ class Observation:
         self.cpu = 0.0
         self.bytes = None
         self.total_cpu = total_cpu
-        self.admission_fraction = 1.0
         self.current_cpu = total_cpu
         self.cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         self.data = dict(samples=0, rss_peak_mib=None, cpu_peak_percent=None, cpu_seconds=None,
@@ -161,7 +160,6 @@ class Registry:
     def __init__(self):
         self._lock = RLock()
         self._live = {}
-        self._fraction = 1.0
 
     def run(self, fn, args, work):
         budget = args._budget
@@ -170,8 +168,6 @@ class Registry:
         try:
             with self._lock:
                 self._live[key] = obs
-                # Admission already applied the current profile. Cut only on a later reduction.
-                obs.admission_fraction = self._fraction
             _context.scope = obs, not work.get("checks_only")
             return fn(args, work)
         finally:
@@ -181,13 +177,20 @@ class Registry:
             if budget.pool is not None and not work.get("checks_only"):
                 budget.pool.release(key)
 
-    def tick(self, fraction):
+    def tick(self, ceiling):
         with self._lock:
-            self._fraction = fraction
             active = list(self._live.values())
-        for obs in active:
-            obs.adjust(int(obs.total_cpu * min(1, fraction / obs.admission_fraction)))
+        # A returning user may find both older small grants and newer large grants.
+        # Rebalance their sum, independent of the mode at each admission.
+        total = sum(obs.total_cpu for obs in active)
+        remaining = min(ceiling, total)
+        for i, obs in enumerate(active):
+            part = max(1, remaining * obs.total_cpu // total)
+            part = min(part, remaining - (len(active) - i - 1))
+            obs.adjust(part)
             obs.sample()
+            remaining -= part
+            total -= obs.total_cpu
 
     def report(self):
         with self._lock:

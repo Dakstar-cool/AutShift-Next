@@ -50,5 +50,16 @@ jobs:
         run: bash tests/ci/delegated.sh tests/test_live_cpu.py
       - name: Run offline fixtures and worktree integration
         run: uv run --no-project --python ${{ matrix.python }} --with pytest --with 'psutil>=6' python -B -m unittest discover -s tests -v
+      - name: Measure four worktrees and score resource forecasts
+        if: runner.os == 'Linux'
+        run: uv run --no-project --python 3.12 --with 'psutil>=6' python -I -B tests/ci/shift_probe.py "$RUNNER_TEMP/shift-demo.html"
+      - name: Export offline demonstration
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shift-demo
+          path: ${{ runner.temp }}/shift-demo.html
+          if-no-files-found: error
+          retention-days: 7
       - name: Check this checkout through the dispatcher
         run: uv run --no-project --python ${{ matrix.python }} --with pytest python -I -B skills/autshift/scripts/dispatcher.py check --cwd . ${{ runner.os != 'Windows' && '--portable' || '' }} --test tests/test_verify.py --check pytest:tests/test_planning.py
