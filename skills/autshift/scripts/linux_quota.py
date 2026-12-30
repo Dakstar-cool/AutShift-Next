@@ -131,6 +131,7 @@ class _Quota:
     def __init__(self, path, fd, cpu, memory):
         self.path = path
         self._fd = fd
+        self._cpu_ceiling = cpu
         self._controls = {
             "cpu.max": f"{cpu} {_PERIOD}", "memory.max": str(memory),
             "memory.swap.max": "0", "memory.oom.group": "1",
@@ -158,6 +159,20 @@ class _Quota:
         self._check()
         if set(_read(self._fd, "cgroup.procs").split()) != {str(pid)}:
             raise OSError("unexpected quota membership")
+
+    def set_cpu_quota(self, pid, cpu):
+        """Adjust the private leaf for a live worker under its control lock."""
+        if type(cpu) is not int or not 1000 <= cpu <= self._cpu_ceiling:
+            raise ValueError("CPU quota must be within the initial allocation")
+        # A running worker may now share its leaf with children.
+        if self._fd < 0 or str(pid) not in _read(self._fd, "cgroup.procs").split():
+            return False
+        value = f"{cpu} {_PERIOD}"
+        with _writer(self._fd, "cpu.max") as stream:
+            _send(stream, value)
+        self._controls["cpu.max"] = value
+        self._check()
+        return True
 
     def open_kill(self):
         """Open an independent, unbuffered handle for the EOF supervisor."""

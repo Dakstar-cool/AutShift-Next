@@ -24,9 +24,11 @@ import ledger
 import operations
 import routing
 import shift_budget
+import shift_control
 import test_runner
 import worker_reuse
 import worktrees
+import workload
 
 
 def portable(cmd):
@@ -137,6 +139,12 @@ def cli():
         worker.add_argument("--jobs", type=int, help="1..8 concurrent slots, defaults to 1 without a profile")
         if action == "capacity":
             continue
+        worker.add_argument("--activity", choices=shift_control.MODES, help="override user presence, default auto")
+        worker.add_argument("--pool-dir", type=Path, help="trusted local directory shared by cooperating dispatchers")
+        worker.add_argument("--pool-slots", type=int, help="cap concurrent Codex turns across the shared pool")
+        worker.add_argument("--model-limit", action="append", metavar="MODEL=LIMIT_ID")
+        worker.add_argument("--wait-reset", type=int, metavar="SECONDS", help="stay alive for a known Codex reset")
+        worker.add_argument("--io-mib-s", type=int, help="serialize operations above this host disk throughput")
         worker.add_argument("--execution", choices=routing.MODES, default="orchestrated",
                             help="auto runs one independent --drain task synchronously")
         worker.add_argument("--reuse-process", action="store_true",
@@ -153,6 +161,9 @@ def cli():
             worker.add_argument("--token", help=argparse.SUPPRESS)
     command("forecast", "Summarize measured operation times and forecast accuracy")
     command("status", "List jobs for the current plan")
+    command("dashboard", "Write a self-contained HTML overview to stdout")
+    command("activity", "Set user presence for this run").add_argument("--mode", required=True,
+                                                                       choices=shift_control.MODES)
     command("result", "Read one stored outcome and answer", attempt=True)
     command("interrupt", "Cancel a queued job or request turn/interrupt", attempt=True)
     command("steer", "Send additional instructions to a running turn", attempt=True, prompt=True)
@@ -173,6 +184,7 @@ def cli():
     if hasattr(args, "profile"):
         try:
             shift_budget.configure(args)
+            shift_control.options(args)
         except ValueError as exc:
             p.error(str(exc))
     return args
@@ -234,6 +246,7 @@ def check_limits(args):
 def check_worker(args):
     import background
     check_limits(args)
+    shift_control.pool_path(args)
     if getattr(args, "reuse_process", False) and (args.jobs != 1 or quota_options(args)):
         raise ValueError("--reuse-process requires --jobs 1 without --cgroup-root")
     if getattr(args, "execution", None) == "direct" and not args.drain:
@@ -350,7 +363,8 @@ def execute(args, work):
             stage = "bootstrap"
         starting = time.perf_counter_ns()
         with (nullcontext(shared) if shared else worker_reuse.Workers(worker)) as workers, \
-                workers.acquire(launch_args, reusable=reusable) as lease:
+                workers.acquire(launch_args, reusable=reusable) as lease, \
+                workload.attach(lease.proc, args.cpu_percent, chat=True):
             proc, client = lease.proc, lease.client
             stage = "model"
             level = work.get("effort")
@@ -456,6 +470,19 @@ def dispatch_loop(args, token):
         while True:
             if budget:
                 budget.publish()
+                if budget.reset.until is not None:
+                    with ledger.session(args.db, readonly=True) as store:
+                        if queue.service(store)["shutdown"]:
+                            return "shutdown"
+                        parked = budget.reset.parked(store)
+                    if parked:
+                        time.sleep(max(0, min(2, budget.reset.until - time.time(),
+                                              budget.reset.end - time.monotonic())))
+                        continue
+                    # The time alone never opens the gate. Require a fresh service response.
+                    budget.invalidate()
+                    refresh_at = 0
+                    deadline = time.monotonic() + args.idle
             while not draining and len(pending) < slots:
                 if adaptive and time.monotonic() >= refresh_at:
                     with ledger.session(args.db, readonly=True) as store:
@@ -484,6 +511,8 @@ def dispatch_loop(args, token):
                                       adaptive=args if adaptive else None, readings=readings,
                                       **quota_options(args))
                     empty = work is None and drain and not pending and not queue.outstanding(store)
+                    if budget and work is None and not pending and not empty:
+                        budget.reset.defer(store, budget)
                 if work == "shutdown":
                     draining = True
                     break
@@ -495,7 +524,11 @@ def dispatch_loop(args, token):
                 if adaptive:
                     assigned.cpu_percent = work["cpu_percent"]
                     assigned.memory_mib = work["memory_mib"]
-                pending.add(pool.submit(execute, assigned, work))
+                if budget:
+                    budget.reset.started()
+                    pending.add(pool.submit(budget.registry.run, execute, assigned, work))
+                else:
+                    pending.add(pool.submit(execute, assigned, work))
             if pending:
                 done, pending = wait(pending, timeout=0.35, return_when=FIRST_COMPLETED)
                 if done:
@@ -505,6 +538,10 @@ def dispatch_loop(args, token):
                 deadline = time.monotonic() + args.idle
             elif draining:
                 return "shutdown"
+            elif budget and budget.reset.until is not None:
+                if getattr(args, "_workers", None) is not None:
+                    args._workers.discard()
+                continue
             elif (remaining := deadline - time.monotonic()) <= 0:
                 return "idle"
             else:
@@ -596,7 +633,8 @@ def launch(args):
                                 != "orchestrated" else {}),
                              **{k: getattr(args, k) for k in ("adaptive", "check_jobs", "usage", "reserve_mib",
                                                              "drain", "reuse_process", "profile",
-                                                             "codex_reserve_percent")
+                                                             "codex_reserve_percent", "activity", "pool_dir",
+                                                             "pool_slots", "model_limit", "wait_reset", "io_mib_s")
                                 if getattr(args, k, None)})
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -662,11 +700,19 @@ def run(args):
         import forecast
         with ledger.session(args.db, readonly=True) as store:
             return forecast.report(store)
-    if action == "status":
+    if action == "activity":
+        with ledger.session(args.db) as store:
+            return shift_control.switch(store, args.mode)
+    if action in ("status", "dashboard"):
         with ledger.session(args.db, readonly=True) as store:
             status = queue.show(store)
             if report := shift_budget.status(store):
                 status["capacity"] = report
+            if peaks := workload.report(store):
+                status["resources"] = peaks
+            if action == "dashboard":
+                import forecast
+                forecasts = forecast.report(store)
         try:
             with queue.exclusive(args.db):
                 status["active"] = False
@@ -677,6 +723,9 @@ def run(args):
             (not status["active"] and row["state"] in ("starting", "running")
              and row.get("edit_stage") != "waiting")
             for row in status["jobs"])
+        if action == "dashboard":
+            import dashboard
+            return dashboard.render(status, forecasts)
         return status
     if hasattr(args, "prompt_file"):
         prompt = prompt_file(args.prompt_file)
@@ -734,6 +783,9 @@ def main():
     except (OSError, sqlite3.Error, subprocess.SubprocessError):
         print("Check ledger, installation, lock and file permissions.", file=sys.stderr)
         return 4
+    if args.action == "dashboard":
+        sys.stdout.buffer.write(result.encode("utf-8"))
+        return 0
     print(json.dumps(result, sort_keys=True))
     if args.action == "check":
         return 0 if result["passed"] else 1

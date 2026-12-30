@@ -45,7 +45,10 @@ jobs:
           c++ --version
           cmake --version
           ctest --version
+      - name: Exercise live CPU adjustment inside a delegated cgroup
+        if: runner.os == 'Linux'
+        run: bash tests/ci/delegated.sh tests/test_live_cpu.py
       - name: Run offline fixtures and worktree integration
-        run: uv run --no-project --python ${{ matrix.python }} --with pytest python -B -m unittest discover -s tests -v
+        run: uv run --no-project --python ${{ matrix.python }} --with pytest --with 'psutil>=6' python -B -m unittest discover -s tests -v
       - name: Check this checkout through the dispatcher
         run: uv run --no-project --python ${{ matrix.python }} --with pytest python -I -B skills/autshift/scripts/dispatcher.py check --cwd . ${{ runner.os != 'Windows' && '--portable' || '' }} --test tests/test_verify.py --check pytest:tests/test_planning.py

@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import threading
 
 
 if os.name == "nt":
@@ -156,11 +157,31 @@ def _create(api, job, info, argv, cwd, streams):
 class _Worker:
     """The subset of Popen needed for a binary stdio worker."""
 
-    def __init__(self, api, info, args, stdin, stdout, limits):
+    def __init__(self, api, info, args, stdin, stdout, limits, job):
         self._api, self._handle = api, info.process
+        self._job = job
+        self._control_lock = threading.Lock()
+        self._cpu_ceiling, self._memory_mib = limits["cpu_percent"], limits["memory_mib"]
         self.pid, self.args, self.limits = info.pid, args, limits
         self.stdin, self.stdout, self.stderr = stdin, stdout, None
         self.returncode = None
+
+    def set_cpu_percent(self, percent):
+        """Adjust only CPU. Keep limits as the verified launch budget for reuse."""
+        if type(percent) is not int or not 1 <= percent <= self._cpu_ceiling:
+            raise ValueError("CPU percentage must be within the initial allocation")
+        with self._control_lock:
+            if self._job is None or self.poll() is not None:
+                return False
+            cpu = _CPU(CPU_FLAGS, percent * 100)
+            self._api.SetInformationJobObject(self._job, CPU_CLASS, C.byref(cpu), C.sizeof(cpu))
+            _verify(self._api, self._job, self._handle, percent, self._memory_mib)
+            return True
+
+    def _stop_control(self):
+        # Wait for any in-flight call before Windows can recycle either handle.
+        with self._control_lock:
+            self._job = None
 
     def wait(self, timeout=None):
         if self.returncode is None:
@@ -217,7 +238,7 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
                                             else open(os.devnull, "wb"))
                 _create(api, job, info, argv, directory, (worker_in, worker_out, error))
             limits = _verify(api, job, info.process, cpu_percent, memory_mib)
-            proc = _Worker(api, info, argv, stdin, stdout, limits)
+            proc = _Worker(api, info, argv, stdin, stdout, limits, job)
             if api.ResumeThread(info.thread) != 1:
                 raise OSError("could not resume the verified worker")
             yield proc
@@ -230,6 +251,7 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False):
                 if info.thread:
                     cleanup.callback(api.CloseHandle, info.thread)
                 if proc is not None:
+                    proc._stop_control()
                     cleanup.callback(proc.wait, 10)
                 cleanup.callback(api.CloseHandle, job)
                 if info.process and proc is None:

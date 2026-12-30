@@ -5,12 +5,28 @@ import subprocess
 import time
 
 
+class _Reading(dict):
+    """Keep non-default limits out of dict copies, JSON reports and ledger rows.
+
+    Only the dispatcher can match a requested model to a limit. The map contains
+    numeric window summaries and fixed reason codes, never raw bucket payloads.
+    """
+
+    __slots__ = ("by_limit_id", "default_model", "catalog_failed")
+
+    def __init__(self, account):
+        super().__init__(account)
+        self.by_limit_id = {}
+        self.default_model = None
+        self.catalog_failed = False
+
+
 def _unknown(reason):
     return dict(known=False, allowed=False, remaining_percent=None, windows=[], reason=reason)
 
 
 def normalize(reply, *, now=None):
-    """Keep only the shared Codex bucket. Other buckets may apply to unrelated models."""
+    """Expose the shared bucket and keep independent quotas for exact lookups."""
     if not isinstance(reply, dict):
         return _unknown("account_unknown")
     # CLI 0.147 lacks this field. On newer servers an explicit null means
@@ -21,14 +37,22 @@ def normalize(reply, *, now=None):
     buckets = reply.get("rateLimitsByLimitId")
     if buckets is not None and not isinstance(buckets, dict):
         return _unknown("account_unknown")
+    now = time.time() if now is None else now
     bucket = (buckets or {}).get("codex", reply.get("rateLimits"))
-    if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
+    reading = _Reading(_bucket(bucket, "codex", permission, now))
+    reading.by_limit_id = {key: _bucket(value, key, permission, now)
+                           for key, value in (buckets or {}).items()
+                           if isinstance(key, str) and key and key != "codex"}
+    return reading
+
+
+def _bucket(bucket, key, permission, now):
+    if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, key):
         return _unknown("account_unknown" if permission else "account_denied")
     capped = bucket.get("spendControlReached")
     if capped is not None and type(capped) is not bool:
         return _unknown("account_unknown")
     denied = not permission or capped or bucket.get("rateLimitReachedType") is not None
-    now = time.time() if now is None else now
     windows = []
     for key in ("primary", "secondary"):
         window = bucket.get(key)
@@ -63,16 +87,33 @@ def read_client(client):
     return normalize(reply)
 
 
+def resolve_default(data, client, args):
+    """Resolve the default in the same authenticated session only if its quota may differ."""
+    if not data["known"] or not (getattr(data, "by_limit_id", None) or getattr(args, "model_limit_ids", None)):
+        return data
+    if not isinstance(data, _Reading):
+        data = _Reading(data)
+    try:
+        model = client.catalog_model(None)
+        if not isinstance(model, str) or not model:
+            raise ValueError("unavailable default")
+        data.default_model = model
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        data.default_model = None
+        data.catalog_failed = True
+    return data
+
+
 def read(args):
     """Use dispatcher-validated worker settings and its normal quota and MCP checks."""
     import dispatcher
 
     try:
         with dispatcher.worker(args) as (proc, client):
-            result = read_client(client)
+            result = resolve_default(read_client(client), client, args)
             # A timed-out writer may still own the stdin lock. Let the process
             # host stop that tree before attempting to close the streams.
-            if result["reason"] != "account_unavailable":
+            if result["reason"] != "account_unavailable" and not getattr(result, "catalog_failed", False):
                 proc.stdin.close()
                 if proc.wait(timeout=5) != 0:
                     return _unknown("account_unavailable")

@@ -13,10 +13,14 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 if os.name == "nt":
     import winjob
+
+if __name__ != "__main__":
+    import workload
 
 
 TAIL_BYTES = 256 * 1024
@@ -117,6 +121,9 @@ class _PosixWorker:
         if (quota is not None and count != -1) or self.pid <= 1:
             raise OSError("worker bootstrap failed")
         self._quota = quota
+        self._control_lock = threading.Lock()
+        self._cpu_ceiling = cpu_percent
+        self._cpu_initial_us = None
         self.limits = {
             "cpu_percent": cpu_percent, "memory_mib": memory_mib,
             "cpu_hard_cap": False, "job_memory": False, "kill_on_close": False,
@@ -126,11 +133,28 @@ class _PosixWorker:
         }
         if quota is not None:
             quota.verify(self.pid)
+            self._cpu_initial_us = quota.limits["cpu_quota_us"]
             self.limits.update(quota.limits, limit_mode="linux_cgroup_v2",
                                scope="cgroup_v2", cleanup="cgroup.kill", swap_max_bytes=0)
             if gate.write(b"G") != 1:
                 raise OSError("could not authorize verified worker")
             gate.close()
+
+    def set_cpu_percent(self, percent):
+        """Adjust a running cgroup only, preserving the original affinity basis."""
+        if type(percent) is not int or not 1 <= percent <= self._cpu_ceiling:
+            raise ValueError("CPU percentage must be within the initial allocation")
+        with self._control_lock:
+            if self._cpu_initial_us is None or self.returncode is not None:
+                return False
+            # The supervisor's status pipe belongs to wait(). Check liveness
+            # through cgroup membership instead of racing it for the exit code.
+            cpu = self._cpu_initial_us * percent // self._cpu_ceiling
+            return self._quota.set_cpu_quota(self.pid, cpu)
+
+    def _stop_control(self):
+        with self._control_lock:
+            self._cpu_initial_us = None
 
     def stats(self):
         return self._quota.stats() if self._quota is not None else {}
@@ -152,6 +176,13 @@ class _PosixWorker:
 @contextmanager
 def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False, cgroup_root=None):
     """Yield a binary stdio worker. No shell, pre-exec callback or global limits."""
+    with _supervised(argv, cwd, cpu_percent, memory_mib, merge_stderr=merge_stderr,
+                     cgroup_root=cgroup_root) as proc, workload.attach(proc, cpu_percent):
+        yield proc
+
+
+@contextmanager
+def _supervised(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False, cgroup_root=None):
     if cgroup_root is not None and sys.platform != "linux":
         raise OSError("Linux cgroups are unavailable on this system")
     if os.name == "nt":
@@ -204,6 +235,8 @@ def limited_process(argv, cwd, cpu_percent, memory_mib, *, merge_stderr=False, c
             proc = _PosixWorker(supervisor, read, argv, cpu_percent, memory_mib, quota, gate)
             yield proc
         finally:
+            if proc is not None:
+                proc._stop_control()
             lifetime.close()
             try:
                 supervisor.wait(timeout=5)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in shift profiles and read-only account gates for new model turns."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,7 +12,10 @@ import time
 
 import ledger
 import operations
+import quota_forecast
 import scheduling
+import shift_control
+import workload
 
 
 @dataclass(frozen=True)
@@ -97,10 +100,21 @@ class Budget:
         self._lock = Lock()
         self._last = None
         self._next_write = 0
-        self._baseline = None
+        self._history = quota_forecast.History()
+        self._forecast = quota_forecast.empty("unmeasured")
+        self._model_refresh_due = False
         self._rate = None
         self._requested = 0
         self.probe_wait = None
+        self.control = shift_control.Control(args)
+        self.registry = workload.Registry()
+        self.pool = None
+        self.reset = shift_control.ResetWait(getattr(args, "wait_reset", None))
+
+    def invalidate(self):
+        with self._lock:
+            self._last = None
+            self._model_refresh_due = False
 
     def _record(self, data, requested):
         now = time.time()
@@ -109,18 +123,9 @@ class Budget:
                 return
             self._requested = requested
             self._last = (data, time.monotonic(), int(now))
-            self._rate = None
-            if not data["known"]:
-                self._baseline = None
-                return
-            windows = tuple((w["duration_mins"], w["resets_at"]) for w in data["windows"])
-            remaining = data["remaining_percent"]
-            if (not self._baseline or self._baseline[0] != windows or self._baseline[1] < remaining
-                    or any(reset is None for _, reset in windows)):
-                self._baseline = windows, remaining, requested
-            elapsed = requested - self._baseline[2]
-            if elapsed >= 60:
-                self._rate = round((self._baseline[1] - remaining) * 3600 / elapsed, 2)
+            self._model_refresh_due = False
+            self._rate, self._forecast = self._history.observe(
+                data, requested, now, self.args.codex_reserve_percent)
 
     def account(self):
         """Return a consistent public snapshot. A reset always requires a new reading."""
@@ -128,10 +133,12 @@ class Budget:
             if self._last is None:
                 return dict(known=False, allowed=False, gate="codex_unmeasured", refresh_due=True,
                             remaining_percent=None, windows=[], reason=None, sampled_at=None,
-                            percentage_points_per_hour=None)
+                            percentage_points_per_hour=None, forecast=quota_forecast.empty("unmeasured"))
             data, measured, at = self._last
-            stale = (time.monotonic() - measured >= (60 if data["known"] else 30)
-                     or any(w["resets_at"] is not None and w["resets_at"] <= time.time()
+            now = time.time()
+            ttl = 60 if data["known"] else 30
+            stale = (not 0 <= now - at < ttl or not 0 <= time.monotonic() - measured < ttl
+                     or any(w["resets_at"] is not None and w["resets_at"] <= now
                             for w in data["windows"]))
             left = data["remaining_percent"]
             reserve = self.args.codex_reserve_percent
@@ -147,17 +154,81 @@ class Budget:
                 gate = "codex_serial"
             else:
                 gate = None
-            return dict(data, sampled_at=at, gate=gate, refresh_due=stale,
-                        percentage_points_per_hour=self._rate)
+            return dict(data, sampled_at=at, gate=gate, refresh_due=stale or self._model_refresh_due,
+                        percentage_points_per_hour=None if stale else self._rate,
+                        forecast=quota_forecast.empty("stale") if stale else self._forecast.copy())
+
+    def _model_status(self, model):
+        """Under the account lock, match only an exact model ID or an operator-supplied alias."""
+        mapping = getattr(self.args, "model_limit_ids", None) or {}
+        if self._last is None:
+            return ("codex_model_unknown" if mapping else None), None
+        data, measured, at = self._last
+        buckets = getattr(data, "by_limit_id", {})
+        if not buckets and not mapping:
+            return None, None
+        if model is None:
+            model = getattr(data, "default_model", None)
+            if not model:
+                return "codex_model_unknown", None
+        keys = {model} if model in buckets else set()
+        if model in mapping and mapping[model] != "codex":
+            keys.add(mapping[model])
+        if not keys:
+            return None, None
+        now = time.time()
+        if not 0 <= now - at < 60 or not 0 <= time.monotonic() - measured < 60:
+            return "codex_model_unknown", None
+        reserve = self.args.codex_reserve_percent
+        resets = {}
+        for key in keys:
+            limit = buckets.get(key)
+            if limit is None:
+                resets.setdefault("unknown", [])
+                continue
+            if any(w["resets_at"] is not None and w["resets_at"] <= now for w in limit["windows"]):
+                self._model_refresh_due = True
+                resets.setdefault("unknown", [])
+                continue
+            if limit["reason"] == "account_denied":
+                reason = "denied"
+            elif not limit["known"]:
+                reason = "unknown"
+            elif not limit["allowed"]:
+                reason = "denied"
+            elif limit["remaining_percent"] <= reserve:
+                reason = "reserve"
+            elif limit["remaining_percent"] <= reserve + 10:
+                reason = "serial"
+            else:
+                continue
+            threshold = reserve + (10 if reason == "serial" else 0)
+            if reason == "denied":
+                threshold = 0 if limit["reason"] == "account_exhausted" else 100
+            resets.setdefault(reason, []).extend(w["resets_at"] for w in limit["windows"]
+                                                if w["resets_at"] is not None and w["remaining_percent"] <= threshold)
+        for reason in ("denied", "unknown", "reserve", "serial"):
+            if reason in resets:
+                return "codex_model_" + reason, min(resets[reason], default=None)
+        return None, None
+
+    def model_gate(self, model):
+        with self._lock:
+            return self._model_status(model)[0]
+
+    def model_recheck_at(self, model):
+        with self._lock:
+            return self._model_status(model)[1]
 
     def after_turn(self, client, result):
         import account_budget
         requested = time.monotonic()
-        data = account_budget.read_client(client)
+        data = account_budget.resolve_default(account_budget.read_client(client), client, self.args)
+        healthy = data["known"] and not getattr(data, "catalog_failed", False)
         if result.get("error") in ("usageLimitExceeded", "sessionBudgetExceeded"):
             data = dict(data, allowed=False, reason="turn_limit")
         self._record(data, requested)
-        return data["known"]
+        return healthy
 
     def sample(self, gpu, needs_chat, idle):
         import account_budget
@@ -165,7 +236,9 @@ class Budget:
         snap = operations.snapshot(args, gpu)
         self.probe_wait = None
         if idle and needs_chat and self.account()["refresh_due"]:
-            capacity = usable(args, _limited_snapshot(snap, self.watch.summary()))
+            effective = copy(args)
+            vars(effective).update(self.control.effective())
+            capacity = usable(effective, _limited_snapshot(snap, self.watch.summary()))
             self.probe_wait = _hold(capacity)
             if not self.probe_wait:
                 if getattr(args, "_workers", None) is not None:
@@ -180,10 +253,17 @@ class Budget:
         return _limited_snapshot(snap, self.watch.summary())
 
     def report(self):
-        return dict(settings(self.args), host=self.watch.summary(), account=self.account(), probe_wait=self.probe_wait,
-                    updated_at=operations.stamp())
+        host = dict(self.watch.summary(), disk_mib_s=self.control.disk_mib_s,
+                    io_pressure=self.control.io_pressure)
+        return dict(settings(self.args), host=host, account=self.account(), probe_wait=self.probe_wait,
+                    effective=self.control.effective(), activity=self.control.activity,
+                    workers=self.registry.report(), shared=self.pool.summary() if self.pool else None,
+                    waiting_until=self.reset.until, updated_at=operations.stamp())
 
     def publish(self, *, force=False):
+        if not force and time.monotonic() >= self._next_write:
+            self.control.update()
+        self.registry.tick(self.control.effective()["cpu_percent"] / self.args.cpu_percent)
         if not force and time.monotonic() < self._next_write:
             return
         report = self.report()
@@ -197,10 +277,16 @@ class Budget:
 def monitor(args):
     import host_watch
     with ledger.session(args.db) as store:
+        shift_control.setup(store, getattr(args, "activity", None))
+        workload.setup(store)
         store.db.execute("""CREATE TABLE IF NOT EXISTS dispatch_capacity(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, report TEXT NOT NULL)""")
-    with host_watch.Watch() as watch:
-        args._budget = Budget(args, watch)
+    with ExitStack() as stack:
+        args._budget = Budget(args, stack.enter_context(host_watch.Watch()))
+        if getattr(args, "pool_dir", None):
+            import shared_budget
+            args._budget.pool = stack.enter_context(shared_budget.Pool(
+                args.pool_dir, args.pool_slots or args.jobs, args.codex_reserve_percent))
         try:
             yield
         finally:
@@ -217,12 +303,14 @@ def status(store):
             report["age_seconds"] = max(0, int(now - reported))
             host = report["host"]
             if host.get("sampled_at") and not 0 <= now - datetime.fromisoformat(host["sampled_at"]).timestamp() <= 6:
-                host.update(stale=True, cpu_busy_percent=None, memory_available_mib=None)
+                host.update(stale=True, cpu_busy_percent=None, memory_available_mib=None, disk_mib_s=None)
             account = report["account"]
-            if account.get("sampled_at") and (
+            account.setdefault("forecast", quota_forecast.empty("unmeasured"))
+            if account.get("sampled_at") is not None and (
                     not 0 <= now - account["sampled_at"] < (60 if account["known"] else 30)
                     or any(w["resets_at"] is not None and w["resets_at"] <= now for w in account["windows"])):
-                account.update(refresh_due=True, gate="codex_stale")
+                account.update(refresh_due=True, gate="codex_stale", percentage_points_per_hour=None,
+                               forecast=quota_forecast.empty("stale"))
             return report
 
 

@@ -71,13 +71,14 @@ _LIMITS = {"--cpu-percent", "--memory-mib", "--timeout"}
 _TESTS = {"--test", "--check"}
 _CONTEXT = {"--context-file", "--context-lines", "--context-symbol"}
 _FLAGS = {"--allow-edits", "--stopped", "--adaptive", "--usage", "--drain", "--compact"}
-_PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file"}
+_PATHS = {"--cwd", "--codex", "--cgroup-root", "--prompt-file", "--repair-file", "--pool-dir"}
 _SUBMIT = {"--cwd", "--prompt-file", "--plan", "--task", "--attempt"}
 _HOST_LIMITS = _LIMITS | {"--jobs", "--reserve-mib", "--codex-reserve-percent"}
 _WORKER_PATHS = {"--cwd", "--codex", "--cgroup-root"}
 _WORKER = (_WORKER_PATHS,
            _HOST_LIMITS | {"--profile", "--idle", "--allow-edits", "--adaptive", "--usage", "--drain",
-                           "--check-jobs", "--execution"})
+                           "--check-jobs", "--execution", "--activity", "--pool-dir", "--pool-slots",
+                           "--wait-reset", "--io-mib-s", "--model-limit"})
 _NO_LEDGER = {"check", "capacity"}
 # Required and optional public options. Never forward the internal serve token.
 _ACTIONS = {
@@ -93,6 +94,7 @@ _ACTIONS = {
     "start": _WORKER,
     "forecast": (set(), set()),
     "status": (set(), set()),
+    "activity": ({"--mode"}, set()),
     "result": ({"--attempt"}, set()),
     "pause": ({"--attempt"}, set()),
     "resume": ({"--attempt"}, set()),
@@ -143,7 +145,7 @@ def _validate(args, probe, systemd_user):
         if action not in ("check", "capacity", "serve", "integrate", "retry-checks"):
             raise ValueError("--systemd-user requires a foreground execution action")
         required = required - {"--cgroup-root"}
-    repeatable = _TESTS | _CONTEXT | ({"--attempt"} if action == "integrate" else {"--allow-file"})
+    repeatable = _TESTS | _CONTEXT | {"--model-limit"} | ({"--attempt"} if action == "integrate" else {"--allow-file"})
     context = {key: [] for key in _CONTEXT}
     editable, tests = [], []
     profile = reserve = None
@@ -163,6 +165,8 @@ def _validate(args, probe, systemd_user):
             raise ValueError("expected a separate dispatcher option value")
         if key in _PATHS:
             _absolute(value)
+        elif key in ("--mode", "--activity") and value not in ("auto", "idle", "active"):
+            raise ValueError("invalid presence override")
         elif key == "--profile":
             profile = shift_budget.PROFILES.get(value)
             if profile is None:

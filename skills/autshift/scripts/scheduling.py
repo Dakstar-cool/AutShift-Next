@@ -6,6 +6,7 @@ Disk and GPU figures are scheduling estimates, never OS-enforced reservations.
 """
 
 from datetime import datetime, timezone
+from math import ceil
 
 import planning
 import verify
@@ -121,7 +122,7 @@ def _share(starts, free):
 
 
 def decide(plan, waiting, active, snapshot, *, cpu_percent, memory_mib, jobs, cpus,
-           now=None, check_jobs=None, reserve_mib=1024) -> list[dict]:
+           now=None, check_jobs=None, reserve_mib=1024, preferences=None) -> list[dict]:
     """Return one ranked decision per waiting attempt, without reserving or mutating state."""
     tasks, order = planning._graph(plan)
     pending = _validate(tasks, waiting, active)
@@ -162,6 +163,13 @@ def decide(plan, waiting, active, snapshot, *, cpu_percent, memory_mib, jobs, cp
                     and all(n <= drained[k] for k, n in needs.items())):
                 planning._reserve(free, needs)
             continue
+        # When available, reserve observed peaks before sharing surplus across lower-ranked jobs.
+        # Predictions never prevent the first eligible task from fitting within its explicit caps.
+        prediction = (preferences or {}).get(row["attempt"], {})
+        for field, metric in (("cpu", "expected_cpu_percent"), ("memory_mib", "expected_mib")):
+            value = prediction.get(metric)
+            if value is not None:
+                needs[field] = max(needs[field], min(free[field], ceil(value)))
         planning._reserve(free, needs)
         busy += key in checks
         row.update(decision="start", reasons=[], cpu_percent=needs["cpu"], memory_mib=needs["memory_mib"])

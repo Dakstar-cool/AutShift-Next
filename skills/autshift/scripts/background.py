@@ -53,7 +53,8 @@ def _posix_path(value, *, directory=False, codex=False):
 def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
                *, portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
                reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False,
-               profile=None, codex_reserve_percent=None):
+               profile=None, codex_reserve_percent=None, activity=None, pool_dir=None,
+               pool_slots=None, model_limit=None, wait_reset=None, io_mib_s=None):
     numbers = (cpu_percent, memory_mib, timeout, idle)
     if any(type(n) is not int or n <= 0 for n in numbers) or cpu_percent > 100:
         raise ValueError("expected positive integer limits with CPU at most 100 percent")
@@ -86,6 +87,14 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
         if profile is None or type(codex_reserve_percent) is not int or not 0 <= codex_reserve_percent <= 100:
             raise ValueError("invalid Codex reserve")
         extra.extend(("--codex-reserve-percent", str(codex_reserve_percent)))
+    for key, value in (("--activity", activity), ("--pool-dir", pool_dir), ("--pool-slots", pool_slots),
+                       ("--wait-reset", wait_reset), ("--io-mib-s", io_mib_s)):
+        if value is not None:
+            if not profile:
+                raise ValueError("runtime controls require a profile")
+            extra.extend((key, str(value)))
+    for mapping in model_limit or ():
+        extra.extend(("--model-limit", mapping))
     if reserve_mib is not None:
         if not adaptive or type(reserve_mib) is not int or not 256 <= reserve_mib <= 2**30:
             raise ValueError("invalid host memory reserve")
@@ -123,7 +132,8 @@ def _arguments(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jo
 def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1, allow_edits=False,
            portable=False, cgroup_root=None, adaptive=False, check_jobs=None, usage=False,
            reserve_mib=None, drain=False, execution="orchestrated", reuse_process=False,
-           profile=None, codex_reserve_percent=None):
+           profile=None, codex_reserve_percent=None, activity=None, pool_dir=None,
+           pool_slots=None, model_limit=None, wait_reset=None, io_mib_s=None):
     """Return the dispatcher process. The caller verifies readiness against the ledger token."""
     if type(portable) is not bool:
         raise ValueError("invalid portable option")
@@ -142,7 +152,9 @@ def launch(db, codex, cwd, cpu_percent, memory_mib, timeout, idle, token, jobs=1
                       jobs, allow_edits, portable=portable, cgroup_root=cgroup_root,
                       adaptive=adaptive, check_jobs=check_jobs, usage=usage, reserve_mib=reserve_mib,
                       drain=drain, execution=execution, reuse_process=reuse_process,
-                      profile=profile, codex_reserve_percent=codex_reserve_percent)
+                      profile=profile, codex_reserve_percent=codex_reserve_percent, activity=activity,
+                      pool_dir=pool_dir, pool_slots=pool_slots, model_limit=model_limit,
+                      wait_reset=wait_reset, io_mib_s=io_mib_s)
     return subprocess.Popen(
         argv, cwd=Path(__file__).resolve().parent, shell=False, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

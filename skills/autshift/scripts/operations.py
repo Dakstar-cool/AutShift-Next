@@ -11,6 +11,7 @@ import forecast
 import ledger
 import resources
 import scheduling
+import workload
 
 
 def setup(store):
@@ -70,6 +71,8 @@ def describe(store, key):
                             for op in store.db.execute(
         "SELECT * FROM dispatch_operations WHERE attempt=? ORDER BY id", (key,))]
     forecast.annotate(store, key, result["operations"], result["decision"])
+    if samples := workload.history(store, key):
+        result["resources"] = samples
     return result
 
 
@@ -88,6 +91,7 @@ def finish(store, attempt, state, details=None):
     store.db.execute("""UPDATE dispatch_operations SET state=?,ended=?,details=? WHERE id=?""",
                      (state, ended, ledger.encode(details), active["id"]))
     observed = forecast.finish(store, active, ended)
+    workload.finish(store, active["id"])
     if observed:
         row = store.db.execute("SELECT decision FROM dispatch_policy WHERE attempt=?", (attempt,)).fetchone()
         if row and row["decision"]:
@@ -157,7 +161,11 @@ def next_operation(store, args, readings):
         op["unsampled"] = op["started"] >= (readings or {}).get("time_utc", "")
     busy = sum(op["kind"] in ("test", "build-test") for op in active)
     budget = getattr(args, "_budget", None)
-    gate = (budget.probe_wait or budget.account()["gate"]) if budget else None
+    account = budget.account() if budget else None
+    gate = (budget.probe_wait or account["gate"]) if budget else None
+    limits = budget.control.effective() if budget else dict(
+        cpu_percent=args.cpu_percent, jobs=args.jobs, reserve_mib=getattr(args, "reserve_mib", None) or 1024)
+    serial = set()
     if gate == "codex_serial" and len(active) == busy:
         gate = None
     waiting = []
@@ -177,14 +185,18 @@ def next_operation(store, args, readings):
         edit = item if item["stage"] is not None else None
         kind = kinds[key] = _kind(edit)
         signatures[key] = forecast.signature(kind, item["model"], item["tests"], phase=item["phase"])
+        model_gate = budget.model_gate(item["model"]) if budget and kind in ("review", "edit") else None
+        if model_gate == "codex_model_serial" and len(active) == busy:
+            serial.add(key)
+            model_gate = None
         if item["paused"]:
             blocked[key] = "paused"
         elif edit and not args.allow_edits:
             blocked[key] = "edits_disabled"
         elif kind in ("test", "build-test") and busy >= args.check_jobs:
             blocked[key] = "check_jobs"
-        elif kind in ("review", "edit") and gate:
-            blocked[key] = gate
+        elif kind in ("review", "edit") and (gate or model_gate):
+            blocked[key] = gate or model_gate
         else:
             waiting.append(dict(item) | {"kind": kind})
     if not waiting and not blocked:
@@ -200,10 +212,13 @@ def next_operation(store, args, readings):
     tasks = [t | {"resources": t["resources"] | overrides.get(t["id"], {})}
              for t in store.plan["tasks"]]
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    choices = scheduling.decide(store.plan | {"tasks": tasks}, waiting, active, readings,
-                                cpu_percent=args.cpu_percent, memory_mib=args.memory_mib,
-                                jobs=args.jobs, cpus=cpus, check_jobs=args.check_jobs,
-                                reserve_mib=getattr(args, "reserve_mib", None) or 1024)
+    peaks = {}
+    if budget:
+        estimates = {sig: workload.estimate(store, sig) for sig in set(signatures.values())}
+        peaks = {key: estimates[sig] for key, sig in signatures.items()}
+    choices = scheduling.decide(store.plan | {"tasks": tasks}, waiting, active, readings, **limits,
+                                memory_mib=args.memory_mib, cpus=cpus, preferences=peaks,
+                                check_jobs=min(limits["jobs"], args.check_jobs))
     choices.extend({"attempt": key, "decision": "wait", "reasons": [reason]}
                    for key, reason in blocked.items())
     started = stamp()
@@ -214,6 +229,14 @@ def next_operation(store, args, readings):
         decision["kind"] = kinds[key]
         decision["forecast"] = predictions[key]
         decision["phase"] = predictions[key]["phase"]
+        if budget:
+            decision["resources"] = peaks[key]
+            if (budget.pool and decision["decision"] == "start" and chosen is None
+                    and kinds[key] in ("review", "edit")):
+                reason = budget.pool.acquire(key, account["remaining_percent"],
+                                             serial=key in serial or account["gate"] == "codex_serial")
+                if reason:
+                    decision.update(decision="wait", reasons=[reason], cpu_percent=0, memory_mib=0)
         if decision["decision"] == "start":
             if chosen is None:
                 chosen = decision
@@ -233,7 +256,9 @@ def next_operation(store, args, readings):
             (attempt,kind,state,started,cpu_percent,memory_mib,limit_mode,reserve_mib)
             VALUES(?,?,'running',?,?,?,?,?)""",
             (key, chosen["kind"], started, chosen["cpu_percent"], chosen["memory_mib"], mode,
-             getattr(args, "reserve_mib", None) or 1024))
+             limits["reserve_mib"]))
+        if budget:
+            workload.start(store, operation.lastrowid, signatures[key], peaks[key])
         forecast.record(store, operation.lastrowid, chosen["forecast"])
         store.log("operation_start", key, decision=chosen)
     return chosen

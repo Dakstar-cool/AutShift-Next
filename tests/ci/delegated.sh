@@ -6,7 +6,7 @@ test "$GITHUB_ACTIONS" = true
 test "$RUNNER_ENVIRONMENT" = github-hosted
 test "$(id -u)" != 0
 case "$1" in
-  tests/live_local_codex.py|tests/probe_limits.py|skills/autshift/scripts/dispatcher.py) ;;
+  tests/live_local_codex.py|tests/probe_limits.py|tests/test_live_cpu.py|skills/autshift/scripts/dispatcher.py) ;;
   *) exit 2 ;;
 esac
 sudo -n systemd-run --quiet --collect --wait --pipe --same-dir \
