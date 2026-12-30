@@ -105,6 +105,7 @@ class Budget:
         self._model_refresh_due = False
         self._rate = None
         self._requested = 0
+        self._remaining_min = None
         self.probe_wait = None
         self.control = shift_control.Control(args)
         self.registry = workload.Registry()
@@ -119,6 +120,9 @@ class Budget:
     def _record(self, data, requested):
         now = time.time()
         with self._lock:
+            if data["known"]:
+                left = data["remaining_percent"]
+                self._remaining_min = left if self._remaining_min is None else min(left, self._remaining_min)
             if requested < self._requested:
                 return
             self._requested = requested
@@ -257,6 +261,7 @@ class Budget:
         host = dict(self.watch.summary(), disk_mib_s=self.control.disk_mib_s,
                     io_pressure=self.control.io_pressure)
         return dict(settings(self.args), host=host, account=self.account(), probe_wait=self.probe_wait,
+                    quota_min_pct=self._remaining_min,
                     effective=self.control.effective(), activity=self.control.activity,
                     workers=self.registry.report(), shared=self.pool.summary() if self.pool else None,
                     waiting_until=self.reset.until, updated_at=operations.stamp())

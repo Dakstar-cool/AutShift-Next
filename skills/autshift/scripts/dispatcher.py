@@ -84,7 +84,7 @@ def with_context(args, prompt):
     return brief_context.prepare(args.cwd, prompt, **selections)
 
 
-def cli():
+def cli(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--db", type=Path, help="trusted local ledger, required except for check and capacity")
     sub = p.add_subparsers(dest="action", required=True)
@@ -178,7 +178,7 @@ def cli():
     retry.add_argument("--stopped", action="store_true", required=True)
     retry.add_argument("--timeout", type=int, default=300)
     portable(retry)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.action not in ("check", "capacity") and args.db is None:
         p.error("--db is required except for check and capacity")
     if hasattr(args, "profile"):
