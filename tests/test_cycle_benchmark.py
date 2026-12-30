@@ -75,6 +75,40 @@ class GitMeasurements(unittest.TestCase):
         self.assertEqual(stats["git_seconds_by_command"], {"status": 6, "rev-parse": 4})
         self.assertNotIn("private", json.dumps(stats))
 
+    def test_snapshot_git_time_includes_nested_calls_and_excludes_other_stages(self):
+        stats = {"git_calls": 5}
+        repo = Path("lab/source").absolute()
+        git = SimpleNamespace(git_candidate=lambda root: subprocess.run(["git", "-C", root, "status"]))
+        wt = SimpleNamespace(base=lambda root: git.git_candidate(root), _linked=None, _checkout=None)
+
+        def snapshot():
+            wt.base(repo)
+            for name in ("private-file", "other-file"):
+                subprocess.run(["git", "update-index", "--", name])
+
+        wt.snapshot = snapshot
+        with patch("time.perf_counter", side_effect=[1, 2, 3, 4, 5, 6, 8, 9, 12, 13, 14, 20]), \
+                patch.object(subprocess, "run"), bench.measure_stages(stats, repo, wt, git) as active, \
+                bench.measure_git(stats, repo, active):
+            subprocess.run(["git", "update-index", "--", "private-file"])
+            wt.snapshot()
+            subprocess.run(["git", "-C", repo, "status"])
+        self.assertEqual(stats["stage_seconds"], {"snapshot": 10})
+        self.assertEqual(stats["snapshot_git_calls"], 3)
+        self.assertEqual(stats["snapshot_git_seconds"], 6)
+        self.assertEqual(stats["snapshot_git_seconds_by_command"], {"status": 1, "update-index": 5})
+        self.assertEqual(stats["git_seconds"], 13)
+        self.assertEqual(stats["git_seconds_by_command"], {"status": 7, "update-index": 6})
+        self.assertNotIn("private", json.dumps(stats))
+
+    def test_empty_snapshot_breakdown_does_not_count_other_git_commands(self):
+        stats = {"git_calls": 1}
+        with patch.object(subprocess, "run"), bench.measure_git(stats, in_snapshot=lambda: False):
+            subprocess.run(["git", "write-tree"])
+        self.assertEqual(stats["snapshot_git_calls"], 0)
+        self.assertEqual(stats["snapshot_git_seconds"], 0.0)
+        self.assertEqual(stats["snapshot_git_seconds_by_command"], {})
+
     def test_disjoint_stages_include_direct_and_in_process_source_reads(self):
         source = Path("source")
         git = SimpleNamespace(git_candidate=lambda root: root)

@@ -98,6 +98,48 @@ class LinkedIndexTests(unittest.TestCase):
                 self.assertIn("core.fsmonitor=false", cmd)
                 self.assertIn("core.untrackedCache=false", cmd)
 
+    def test_snapshot_options_scoped_to_verified_large_worker(self):
+        self.checkout()
+        before = wt._manifest(self.repo, self.revision)
+        with patch.object(sys, "platform", "win32"):
+            self.assertEqual(wt._snapshot_options(self.repo, before), ())
+            self.assertEqual(wt._snapshot_options(self.worker, list(before)[:128]), ())
+            self.assertEqual(wt._snapshot_options(self.worker, before), ("-c", "core.fscache=true"))
+        with patch.object(sys, "platform", "linux"):
+            self.assertEqual(wt._snapshot_options(self.worker, before), ())
+        self.git("config", "user.name", "Changed")
+        with patch.object(sys, "platform", "win32"):
+            self.assertEqual(wt._snapshot_options(self.worker, before), ())
+
+    def test_diff_and_add_respect_explicit_local_fscache(self):
+        self.git("config", "core.fsCache", "false")
+        self.checkout()
+        self.check_staging(False)
+
+    def test_diff_and_add_with_verified_worker_and_literal_names(self):
+        self.checkout()
+        self.check_staging(sys.platform == "win32")
+
+    def check_staging(self, enabled):
+        names = ["links/part 9.txt", "links/new file.txt", "links/part 7.txt"]
+        (self.worker / names[0]).write_bytes(b"edited\n")
+        (self.worker / names[1]).write_bytes(b"new\n")
+        (self.worker / names[2]).unlink()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+            result = wt.snapshot(self.repo, self.worker, self.revision, names)
+        self.assertEqual(result["files"], sorted(names))
+        commands = [c.args[0] for c in calls.call_args_list if "diff" in c.args[0] or "add" in c.args[0]]
+        self.assertEqual(len(commands), 2)
+        for cmd in commands:
+            self.assertEqual("core.fscache=true" in cmd, enabled)
+            self.assertIn("core.fsmonitor=false", cmd)
+            self.assertIn("core.untrackedCache=false", cmd)
+        self.assertIn("--no-ext-diff", commands[0])
+        self.assertIn("--no-textconv", commands[0])
+        self.assertIn("--pathspec-file-nul", commands[1])
+        self.assertEqual(wt.base(self.worker), result["commit"])
+        self.assertEqual(wt.base(self.repo), self.revision)
+
     def test_new_staged_data_and_flags_are_never_hidden(self):
         self.checkout()
         name = "links/part 9.txt"

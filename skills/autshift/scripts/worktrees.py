@@ -324,8 +324,16 @@ def _manifest(root, tree=None):
     return files
 
 
-def _files(target):
+def _check_entry(info):
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("unsafe worktree entry")
+
+
+def _walk_files(target):
     # Include ignored paths and embedded repositories which status can omit.
+    # Check every directory in the caller before descending, even when the
+    # leaf file checks below are batched.
     stack = [(os.fspath(target), "")]
     while stack:
         directory, prefix = stack.pop()
@@ -333,18 +341,51 @@ def _files(target):
             for entry in entries:
                 if not prefix and entry.name == ".git":
                     continue
-                # DirEntry on Windows omits the hard-link count. Always ask
-                # the filesystem for the actual count before accepting a file.
-                info = os.lstat(entry.path) if os.name == "nt" else entry.stat(follow_symlinks=False)
-                if (stat.S_ISLNK(info.st_mode) or entry.name.casefold() == ".git"
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                if entry.name.casefold() == ".git":
                     raise ValueError("unsafe worktree entry")
-                if stat.S_ISDIR(info.st_mode):
+                if entry.is_dir(follow_symlinks=False):
+                    info = os.lstat(entry.path)
+                    _check_entry(info)
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise ValueError("worktree directory changed")
                     stack.append((entry.path, prefix + entry.name + "/"))
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    yield prefix + entry.name
                 else:
-                    raise ValueError("expected regular, unlinked files")
+                    yield entry.path, prefix + entry.name
+
+
+def _checked_name(entry):
+    path, name = entry
+    # Windows DirEntry.stat does not supply the actual hard-link count.
+    info = os.lstat(path)
+    _check_entry(info)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("expected regular, unlinked files")
+    return name
+
+
+def _check_files(batch):
+    return [_checked_name(entry) for entry in batch]
+
+
+def _files(target, *, workers=1):
+    if workers == 1:
+        yield from map(_checked_name, _walk_files(target))
+        return
+
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import batched
+
+    # Limit outstanding paths even if an untrusted worker added many files.
+    # Resolve each batch before exposing its names. Fail before Git diff/add.
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for batch in batched(_walk_files(target), 64):
+            pending.append(pool.submit(_check_files, batch))
+            if len(pending) >= workers * 2:
+                yield from pending.popleft().result()
+        while pending:
+            yield from pending.popleft().result()
 
 
 def _changes(before, after):
@@ -358,7 +399,7 @@ def create(repo: Path, target: Path, revision: str) -> None:
     _checkout(root, _plain(target), revision, files)
 
 
-def _checkout_options(root):
+def _checkout_options(root, file_count=0):
     """Parallelize large checkouts without overriding an existing local policy."""
     cache = sources._INSPECTIONS.get()
     if not cache or "verified" not in cache:
@@ -369,7 +410,8 @@ def _checkout_options(root):
     # Git itself knows how many entries have to be populated. Small trees
     # stay sequential even when the host can support parallel checkouts.
     cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
-    workers = min(4, cpus)
+    limit = 8 if sys.platform == "win32" and file_count >= 4096 else 4
+    workers = min(limit, cpus)
     if workers < 2:
         return ()
     return ("-c", f"checkout.workers={workers}", "-c", "checkout.thresholdForParallelism=1024")
@@ -436,7 +478,7 @@ def _checkout(root, target, revision, files=None):
     if target.is_relative_to(root) or os.path.lexists(target):
         raise ValueError("expected a new worktree outside the source checkout")
     target.mkdir(parents=True, exist_ok=False)
-    options = _checkout_options(root)
+    options = _checkout_options(root, len(files) if files else 0)
     _git(root, *options, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
     _linked(root, target, revision, clean=True, prefetch=files if options else None)
 
@@ -470,12 +512,26 @@ def _worker_index(target):
     return _manifest(target)
 
 
+def _snapshot_options(target, before):
+    """Allow Git for Windows to query directory metadata within one diff or add."""
+    if sys.platform == "win32" and len(before) > 128:
+        cache = sources._INSPECTIONS.get()
+        saved = cache and cache.get("detached", {}).get(target)
+        if (saved and b"fscache" not in saved[0][1].lower()
+                and sources._config_snapshot(target) == saved[0]):
+            return ("-c", "core.fscache=true")
+    return ()
+
+
 def _unstaged(target, revision, before):
     if _worker_index(target) != before:
         raise ValueError("worker changed the Git index")
-    changed = set(_files(target)) ^ before.keys()
-    diff = _git(target, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                "--name-only", "-z", revision, "--")
+    workers = 1
+    if sys.platform == "win32" and len(before) >= 1024:
+        workers = min(4, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+    changed = set(_files(target, workers=workers)) ^ before.keys()
+    diff = _git(target, *_snapshot_options(target, before), "diff", "--no-ext-diff", "--no-textconv",
+                "--no-renames", "--name-only", "-z", revision, "--")
     changed.update(name.decode("utf-8") for name in diff.split(b"\0") if name)
     return changed
 
@@ -490,7 +546,8 @@ def snapshot(repo: Path, target: Path, revision: str, paths: list[str]) -> dict:
     if not changed or not changed <= allowed:
         raise ValueError("empty or out-of-scope worker result")
     payload = b"".join(name.encode("utf-8") + b"\0" for name in sorted(changed))
-    _git(target, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=payload)
+    _git(target, *_snapshot_options(target, before), "add", "-A", "--pathspec-from-file=-",
+         "--pathspec-file-nul", data=payload)
     return _commit(root, target, revision, before, changed, "AutShift worker snapshot")
 
 

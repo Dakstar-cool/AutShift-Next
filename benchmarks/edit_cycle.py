@@ -10,7 +10,9 @@ For paired runs, git_by_command counts direct launches and git_seconds
 includes process startup, waiting and output collection for those commands.
 Add --files 4096 to paired runs for a deterministic 4096-file checkout and
 disjoint checkout, snapshot and source inspection timings. linked_seconds
-is the validation portion of the two checkouts, not an additional stage.
+is contained in checkout_seconds, and snapshot_git_seconds_by_command breaks
+down Git time within the snapshot. non_checkout_seconds excludes both
+checkouts and the two test batches from total wall time.
 """
 
 from contextlib import contextmanager, nullcontext
@@ -77,7 +79,7 @@ def git_command(command):
 
 
 @contextmanager
-def measure_git(stats, repo=None):
+def measure_git(stats, repo=None, in_snapshot=None):
     """Observe synchronous run calls only inside the paired child, after CLI imports."""
     import subprocess
     from time import perf_counter
@@ -88,6 +90,9 @@ def measure_git(stats, repo=None):
     stats["git_seconds"] = 0.0
     if repo is not None:
         stats["source_status_seconds"] = stats["linked_status_seconds"] = 0.0
+    if in_snapshot is not None:
+        snapshot_durations = stats["snapshot_git_seconds_by_command"] = {}
+        stats["snapshot_git_calls"] = 0
 
     def timed(*args, **kwargs):
         command = args[0] if args else kwargs.get("args")
@@ -102,6 +107,9 @@ def measure_git(stats, repo=None):
             stats["git_seconds"] += elapsed
             durations[name] = durations.get(name, 0.0) + elapsed
             counts[name] = counts.get(name, 0) + 1
+            if in_snapshot is not None and in_snapshot():
+                stats["snapshot_git_calls"] += 1
+                snapshot_durations[name] = snapshot_durations.get(name, 0.0) + elapsed
             if name == "status" and repo is not None:
                 # Both scripts invoke status with an absolute -C path. Do not log paths.
                 require(os.fsdecode(command[1]) == "-C", "expected a status working directory")
@@ -118,6 +126,8 @@ def measure_git(stats, repo=None):
     # The independent Popen audit hook remains the sole source of git_calls.
     # Fail closed if a runner starts bypassing subprocess.run or passing strings.
     require(sum(counts.values()) == stats["git_calls"], "incomplete Git command accounting")
+    if in_snapshot is not None:
+        stats["snapshot_git_seconds"] = sum(snapshot_durations.values(), 0.0)
 
 
 @contextmanager
@@ -162,7 +172,8 @@ def measure_stages(stats, repo, wt, sources):
             func = getattr(module, name)
             originals.append((module, name, func))
             setattr(module, name, observe(func, stage))
-        yield
+        # Nested source checks during snapshot belong to the snapshot itself.
+        yield lambda: active == "snapshot"
     finally:
         for module, name, func in originals:
             setattr(module, name, func)
@@ -243,7 +254,7 @@ def invoke(scripts, action, argv, *, paired=False, stages=False):
             import worktrees
             repo = root / "source"
             timings = measure_stages(stats, repo, worktrees, worktrees.sources)
-        with timings, measure_git(stats, repo) if paired else nullcontext():
+        with timings as in_snapshot, measure_git(stats, repo, in_snapshot) if paired else nullcontext():
             result = cycle.run(cycle.cli(argv))
     else:
         sys.argv = [cli.__file__, *argv]
@@ -397,11 +408,17 @@ def sample(root, scripts, mode, *, paired=False, files=None):
             targeted = timed["checkout"] + timed["snapshot"] + timed["source"]
             require(counts["checkout"] == counts["linked"] == 2 and counts["snapshot"] == 1 and counts["source"] > 0
                     and 0 < timed["linked"] <= timed["checkout"]
+                    and 0 <= counters[0]["snapshot_git_calls"] <= row["git_calls"]
+                    and 0 <= counters[0]["snapshot_git_seconds"] <= timed["snapshot"]
                     and min(timed.values()) > 0 and targeted <= row["outside_checks_seconds"],
                     "invalid stage measurements")
             row.update(files=files, checkouts=counts["checkout"], snapshots=counts["snapshot"],
                        source_inspections=counts["source"], checkout_seconds=timed["checkout"],
+                       non_checkout_seconds=row["outside_checks_seconds"] - timed["checkout"],
                        snapshot_seconds=timed["snapshot"], source_seconds=timed["source"],
+                       snapshot_git_seconds_by_command=counters[0]["snapshot_git_seconds_by_command"],
+                       snapshot_git_calls=counters[0]["snapshot_git_calls"],
+                       snapshot_git_seconds=counters[0]["snapshot_git_seconds"],
                        linked_checks=counts["linked"], linked_seconds=timed["linked"],
                        source_status_seconds=counters[0]["source_status_seconds"],
                        linked_status_seconds=counters[0]["linked_status_seconds"], targeted_seconds=targeted)

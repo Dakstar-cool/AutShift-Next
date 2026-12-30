@@ -43,6 +43,24 @@ class ParallelCheckoutTests(unittest.TestCase):
             self.assertEqual(wt._checkout_options(self.repo), ())
         self.assertEqual(wt._checkout_options(self.repo), ())
 
+    def test_large_windows_checkout_also_respects_capacity_and_configuration(self):
+        def workers(files):
+            return wt._checkout_options(self.repo, files)[1]
+
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.rev)
+            self.assertEqual(workers(4095), "checkout.workers=4")
+            self.assertEqual(workers(4096), "checkout.workers=8" if sys.platform == "win32"
+                             else "checkout.workers=4")
+            with patch.object(sys, "platform", "win32"):
+                for cpus in (2, 4, 6, 8, 24):
+                    self.cpus.return_value = cpus
+                    self.assertEqual(workers(8192), f"checkout.workers={min(cpus, 8)}")
+        wt._git(self.repo, "config", "checkout.workers", "2")
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.rev)
+            self.assertEqual(wt._checkout_options(self.repo, 8192), ())
+
     def test_local_worker_or_threshold_settings_are_preserved(self):
         for key in ("CheckOut.workers", "checkout.thresholdForParallelism"):
             with self.subTest(key=key), wt.inspection_scope():

@@ -132,9 +132,9 @@ For one independent task, [run an approved edit in one command](skills/autshift/
 
 Within a cycle the coordinator reuses separate SQLite connections for reads and writes. For a small source checkout, it can recheck every file against the Git tree in process and verify loose commits without launching `git cat-file`. Git still checks the worker and integration checkouts and runs `status` on the source before publication. [Compare two versions offline](skills/autshift/references/execution.md#measure-coordinator-overhead-offline) to see Git launches by subcommand, time spent in Git, integration time and total time for the same edit and tests.
 
-For larger trees, Git can populate each detached worktree with up to four workers. The coordinator can verify an ordinary v2 index in process and still walks every worker file before staging. Add `--files 4096` to the paired benchmark to time both checkouts, the snapshot and independent source inspections separately.
+For larger trees, Git can populate each detached worktree with up to four workers (up to eight on Windows for 4096 files or more). The coordinator can verify an ordinary v2 index in process and still walks every worker file before staging. Add `--files 4096` to the paired benchmark to time both checkouts, the snapshot and independent source inspections separately.
 
-On Windows a fresh parallel checkout can read small, recently written files concurrently before Git checks the entire worktree. The paired benchmark includes this work in `linked_seconds` for both the worker and integration checkouts.
+On Windows a fresh parallel checkout can read small, recently written files concurrently before Git checks the entire worktree. The paired benchmark includes this work in `linked_seconds` for both the worker and integration checkouts. On Windows, up to four threads check files in large trees before staging. Both `git diff` and `git add` wait for the full filesystem check.
 
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 
