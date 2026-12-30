@@ -6,9 +6,11 @@ Use --mode combined --baseline OLD --candidate NEW --pairs 5 for alternating
 pairs, or --mode separate|combined --scripts DIR for single-version runs.
 Each sample has an independent checkout and database.
 Only the model is simulated. Both test files must pass in both worktrees.
+For paired runs, git_by_command counts direct launches and git_seconds
+includes process startup, waiting and output collection for those commands.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,11 @@ HERE = Path(__file__).resolve()
 DEFAULT = HERE.parents[1] / "skills/autshift/scripts"
 SIDES = ("baseline", "candidate")
 PHASES = ("prepare", "edit_and_check", "integration")
+GIT_COMMANDS = frozenset("""
+    add cat-file check-ref-format checkout-index cherry-pick commit-tree config diff
+    diff-index diff-tree for-each-ref ls-files ls-tree merge-base merge-tree read-tree
+    rev-parse show-ref status symbolic-ref update-index update-ref worktree write-tree
+""".split())
 CHECKS = ["tests/test_value.py", "tests/test_double.py"]
 BEFORE = b"N = 0\n"
 AFTER = b"N = 2\n"
@@ -38,7 +45,64 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def invoke(scripts, action, argv):
+def git_launch(executable, command):
+    """Only recover the executable from a Windows Popen audit string."""
+    if not executable:
+        if isinstance(command, str):
+            executable = command[1:].partition('"')[0] if command.startswith('"') else command.partition(" ")[0]
+        else:
+            executable = command[0]
+    return os.path.basename(os.fsdecode(executable)).casefold() in ("git", "git.exe")
+
+
+def git_command(command):
+    """Classify Git's argv before Windows renders it. Only report known subcommands."""
+    if not isinstance(command, (list, tuple)) or not command:
+        return None
+    if not git_launch(None, command):
+        return None
+    tokens = iter(command[1:])
+    for token in tokens:
+        name = os.fsdecode(token)
+        if name in ("-C", "-c"):
+            next(tokens, None)  # A directory or config value can itself look like a subcommand.
+        elif name not in ("--no-pager", "--no-optional-locks", "--literal-pathspecs"):
+            return name if name in GIT_COMMANDS else "other"
+    return "other"
+
+
+@contextmanager
+def measure_git(stats):
+    """Observe synchronous run calls only inside the paired child, after CLI imports."""
+    import subprocess
+    from time import perf_counter
+
+    original = subprocess.run
+    counts = stats["git_by_command"] = {}
+    stats["git_seconds"] = 0.0
+
+    def timed(*args, **kwargs):
+        name = git_command(args[0] if args else kwargs.get("args"))
+        if name is None:
+            return original(*args, **kwargs)
+        start = perf_counter()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            stats["git_seconds"] += perf_counter() - start
+            counts[name] = counts.get(name, 0) + 1
+
+    subprocess.run = timed
+    try:
+        yield
+    finally:
+        subprocess.run = original
+    # The independent Popen audit hook remains the sole source of git_calls.
+    # Fail closed if a runner starts bypassing subprocess.run or passing strings.
+    require(sum(counts.values()) == stats["git_calls"], "incomplete Git command accounting")
+
+
+def invoke(scripts, action, argv, *, paired=False):
     """Run inside each timed Python invocation. The parent starts the clock."""
     from time import perf_counter
 
@@ -50,14 +114,9 @@ def invoke(scripts, action, argv):
         if event != "subprocess.Popen":
             return
         exe, command = args[:2]
-        if not exe:
-            if isinstance(command, str):  # Windows passes a rendered command line.
-                exe = command[1:].partition('"')[0] if command.startswith('"') else command.partition(" ")[0]
-            else:
-                exe = command[0]
-        if os.path.basename(os.fsdecode(exe)).casefold() in ("git", "git.exe"):
+        if git_launch(exe, command):
             stats["git_calls"] += 1
-        elif os.name == "posix" and exe == sys.executable and "--supervise" in command:
+        elif os.name == "posix" and (exe or command[0]) == sys.executable and "--supervise" in command:
             stats["python_supervisors"] += 1
         else:
             raise RuntimeError("unexpected command in offline benchmark")
@@ -112,7 +171,8 @@ def invoke(scripts, action, argv):
             return receipt
 
         test_runner.run = timed_checks
-        result = cycle.run(cycle.cli(argv))
+        with measure_git(stats) if paired else nullcontext():
+            result = cycle.run(cycle.cli(argv))
     else:
         sys.argv = [cli.__file__, *argv]
         result = cli.run(cli.cli())
@@ -170,7 +230,8 @@ def sample(root, scripts, mode, *, paired=False):
     (root / "plan.json").write_bytes(json.dumps(plan).encode())
     (root / "brief.txt").write_bytes(BRIEF.encode())
     (root / ("codex.exe" if os.name == "nt" else "codex")).touch(mode=0o700)
-    calls = {key: [sys.executable, "-I", "-B", HERE, "--invoke", scripts, key, *argv]
+    entry = "--invoke-paired" if paired else "--invoke"
+    calls = {key: [sys.executable, "-I", "-B", HERE, entry, scripts, key, *argv]
              for key, argv in commands(root, mode).items()}
     outputs, stages = {}, {}
     begin = start = perf_counter()
@@ -230,7 +291,10 @@ def sample(root, scripts, mode, *, paired=False):
         batches = counters[0]["batches"]
         require(row["git_calls"] > 0 and min(phases.values()) >= 0 and sum(phases.values()) <= wall + 0.000002
                 and len(batches) == 2 and min(batches) > 0 and sum(batches) < wall, "invalid measurements")
-        row.update(phases, base=base, checks_seconds=sum(batches), outside_checks_seconds=wall - sum(batches))
+        git_seconds = counters[0]["git_seconds"]
+        require(0 < git_seconds <= wall, "invalid Git duration")
+        row.update(phases, base=base, checks_seconds=sum(batches), outside_checks_seconds=wall - sum(batches),
+                   git_by_command=counters[0]["git_by_command"], git_seconds=git_seconds)
     return row
 
 
@@ -319,7 +383,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--invoke"]:
-        invoke(sys.argv[2], sys.argv[3], sys.argv[4:])
+    if sys.argv[1:2] in (["--invoke"], ["--invoke-paired"]):
+        invoke(sys.argv[2], sys.argv[3], sys.argv[4:], paired=sys.argv[1] == "--invoke-paired")
     else:
         main()

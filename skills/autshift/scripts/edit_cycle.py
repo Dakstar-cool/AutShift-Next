@@ -78,7 +78,7 @@ def _prepare(args):
         raise ValueError("use separate edit and integration steps to change an approved check input")
     prompt = dispatcher.prompt_file(args.prompt_file)
     revision = worktrees.base(args.cwd)
-    if worktrees.branch_head(args.cwd, args.branch) is not None:
+    if worktrees.branch_exists(args.cwd, args.branch):
         raise ledger.Conflict("integration branch already exists")
     prompt, context = dispatcher.with_context(args, prompt)
     return plan, revision, prompt, context

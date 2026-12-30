@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,43 @@ def result(seconds, calls):
     return dict(base="initial", tree="same", edit_checks={"passed": True},
                 integration_checks={"passed": True}, python_tests=4, git_calls=calls,
                 wall_seconds=seconds, python_supervisors=0)
+
+
+class GitMeasurements(unittest.TestCase):
+    def test_windows_rendered_and_posix_audit_events(self):
+        argv = [str(Path("Program Files") / "Git" / "GIT.EXE"), "-C", "folder name", "status"]
+        rendered = subprocess.list2cmdline(argv)
+        self.assertTrue(bench.git_launch(None, rendered))
+        self.assertTrue(bench.git_launch(None, "git status"))
+        self.assertTrue(bench.git_launch(b"/bin/git", [b"git", b"status"]))
+        self.assertFalse(bench.git_launch("other", rendered))
+        self.assertFalse(bench.git_launch(None, 'python.exe "git status"'))
+        self.assertEqual(bench.git_command(argv), "status")
+        self.assertIsNone(bench.git_command(rendered))
+
+    def test_counts_only_git_and_never_uses_paths_or_arguments_as_labels(self):
+        stats = {"git_calls": 3}
+        with patch("time.perf_counter", side_effect=[1, 2, 4, 6, 8, 11]), \
+                patch.object(subprocess, "run") as original:
+            with bench.measure_git(stats):
+                command = ["git", "-C", "status", "-c", "private.setting=a b", "ls-tree", "private-ref"]
+                self.assertIs(subprocess.run(command), original.return_value)
+                subprocess.run(args=[b"git", b"--no-pager", b"ls-tree", b"HEAD"])
+                subprocess.run(["python", "git", "config"])
+                subprocess.run(["git.exe", "private-alias", "cat-file"])
+            self.assertIs(subprocess.run, original)
+            self.assertEqual(original.call_count, 4)
+        self.assertEqual(stats, {"git_calls": 3, "git_seconds": 6,
+                                 "git_by_command": {"ls-tree": 2, "other": 1}})
+
+    def test_missing_launch_and_exceptions_restore_runner(self):
+        original = subprocess.run
+        with self.assertRaisesRegex(RuntimeError, "incomplete Git"), bench.measure_git({"git_calls": 1}):
+            pass
+        self.assertIs(subprocess.run, original)
+        with self.assertRaisesRegex(ValueError, "failed"), bench.measure_git({"git_calls": 0}):
+            raise ValueError("failed")
+        self.assertIs(subprocess.run, original)
 
 
 class CycleBenchmark(unittest.TestCase):

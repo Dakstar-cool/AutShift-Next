@@ -81,7 +81,12 @@ One Python coordinator replaces five CLI launches (`init`, `submit-edit`, `serve
 
 Within one run the coordinator reuses separate SQLite connections for reads and writes. Each ledger operation still has its own short transaction. The coordinator closes the connections before releasing the lock.
 
-For standard Git layouts, the coordinator can reuse a local configuration check when the file contents match byte for byte and there are no included settings. It can reuse file manifests with modes and object IDs for the duration of the cycle, keyed by immutable Git objects' full IDs. It always reads live checkout status, the index, `HEAD` and Git refs afresh. It verifies the source revision again immediately before creating the integration worktree.
+On every checkout inspection, `git_candidate` reads current status and `HEAD`. The coordinator verifies the source revision again immediately before creating the integration worktree. The following rules apply within a single cycle.
+
+- For standard Git layouts, the coordinator can reuse a local configuration check when there are no included settings and the file contents match byte for byte.
+- For up to three checkouts, the coordinator can reuse the tracked-file visibility check separately for each checkout. This requires an ordinary, self-contained Git v2 index of at most 1 MiB. It compares all bytes of the index and verified configuration. The first inspection, changed data, unverified configuration, other formats and even potential split or sparse index markers trigger `git ls-files`. A change to the inspected data during the comparison aborts the operation.
+- To build a manifest of the current index, `_manifest` always queries Git for file modes, stages and object IDs. Only manifests of immutable Git objects can be reused, keyed by checkout and full object ID.
+- For a clean linked worktree, one `git rev-parse` confirms the checkout root, common and administrative Git directories, commit and detached `HEAD`. To check branch name availability, the coordinator uses `git show-ref --exists`. On older Git versions without that option, it uses `git symbolic-ref` followed by `git rev-parse` if needed. Branch creation still requires an unused name.
 
 Automatic integration rejects overlap between `--allow-file` and the explicit input paths of approved check profiles. To change a test or a build manifest, use separate steps and review the changes before integration. Other edited files can still influence tests indirectly.
 
@@ -107,9 +112,10 @@ To compare two versions of `edit_cycle.py` in the same mode, run a paired series
 & $python -I -B benchmarks/edit_cycle.py --mode combined --baseline $baselineScripts --candidate $candidateScripts --lab $lab --pairs 5
 ~~~
 
-The benchmark verifies the base commit, final Git tree, file contents in both worktrees and the results of all four unittest launches. It stops if the scripts change during the series. The JSON includes individual `runs`, a `median` for each metric and the `reduction_percent` relative to the baseline median. A negative percentage means the metric increased.
+The benchmark verifies the base commit, final Git tree, file contents in both worktrees and the results of all four unittest launches. It stops if the scripts change during the series. The JSON includes individual `runs`, a `median` for each numeric metric and the `reduction_percent` for metrics with a nonzero baseline median. A negative percentage means the metric increased.
 
-- `git_calls` counts direct Git launches from Python during the cycle.
+- `git_calls` counts direct Git launches from Python during the cycle. Each run's `git_by_command` groups them by subcommand without paths or arguments. Unknown names count toward `other`. The counts must sum to `git_calls`.
+- `git_seconds` sums the time spent in synchronous Git calls, including process startup, waiting and output collection. This time is already included in the stage and cycle durations.
 - `wall_seconds` includes coordinator startup. Fixture setup and result verification happen outside the timed interval.
 - `prepare_seconds`, `edit_and_check_seconds` and `integration_seconds` measure the stages inside the coordinator.
 - `checks_seconds` measures both test batches together. `outside_checks_seconds` is total time minus those checks.

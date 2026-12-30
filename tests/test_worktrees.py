@@ -179,6 +179,38 @@ class WorktreeTests(unittest.TestCase):
         finally:
             back.write_bytes(original)
 
+    def test_clean_linked_read_rejects_moved_or_attached_target_at_same_commit(self):
+        wt.create(self.repo, self.worker, self.rev)
+        root = wt._plain(self.repo)
+        with wt.inspection_scope():
+            wt._linked(root, self.worker, self.rev, clean=True)
+            with self.assertRaises(ValueError):
+                wt._linked(root, self.worker, "0" * 40, clean=True)
+            self.git("switch", "-qc", "attached", cwd=self.worker)
+            self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.worker), self.rev)
+            with self.assertRaisesRegex(ValueError, "detached"):
+                wt._linked(root, self.worker, self.rev, clean=True)
+
+    def test_recheck_back_pointer_before_creating_branch(self):
+        commit = self.save(self.worker, "main.txt", b"changed")
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.worker))
+        back = admin / "gitdir"
+        original, inspect = back.read_bytes(), wt.sources._linked_head
+
+        def change(*args):
+            result = inspect(*args)
+            back.write_bytes(str(self.repo / ".git").encode("utf-8"))
+            return result
+
+        try:
+            with patch.object(wt.sources, "_linked_head", side_effect=change) as read:
+                with self.assertRaisesRegex(ValueError, "detached"):
+                    wt.publish(self.repo, self.worker, self.rev, commit, "late")
+                read.assert_called_once()
+            self.assertIsNone(wt.branch_head(self.repo, "late"))
+        finally:
+            back.write_bytes(original)
+
     def test_reject_empty_untracked_ignored_and_staged_changes(self):
         wt.create(self.repo, self.worker, self.rev)
         def capture():

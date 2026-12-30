@@ -26,7 +26,7 @@ def _reserve(args, repo, revision):
     attempts = args.attempt
     if not 1 <= len(attempts) <= 16 or len(set(attempts)) != len(attempts):
         raise ValueError("specify 1..16 distinct edit attempts")
-    if worktrees.branch_head(repo, args.branch) is not None:
+    if worktrees.branch_exists(repo, args.branch):
         raise ledger.Conflict("integration branch already exists")
     commits, tests = [], []
     target = args.db.parent / ("as-i-" + uuid.uuid4().hex)

@@ -63,7 +63,7 @@ class CycleTests(unittest.TestCase):
 
     def fake_checkout(self):
         self.enterContext(patch.object(worktrees, "base", return_value="a" * 40))
-        self.branch = self.enterContext(patch.object(worktrees, "branch_head", return_value=None))
+        self.branch = self.enterContext(patch.object(worktrees, "branch_exists", return_value=False))
         self.enterContext(patch.object(worktrees, "create"))
         check = self.enterContext(patch.object(dispatcher.edit_jobs, "check"))
         check.return_value = dict(stage="passed", snapshot="b" * 40, files=["value.py"],
@@ -72,7 +72,7 @@ class CycleTests(unittest.TestCase):
 
     def test_existing_ledger_or_ref_must_not_consume_a_turn(self):
         self.fake_checkout()
-        self.branch.return_value = "c" * 40
+        self.branch.return_value = True
         with self.assertRaisesRegex(ledger.Conflict, "branch"):
             cycle.run(cycle.cli(self.argv))
         self.assertFalse(self.db.exists())

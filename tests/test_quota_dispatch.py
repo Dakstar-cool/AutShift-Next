@@ -208,10 +208,13 @@ class QuotaDispatch(unittest.TestCase):
             run.assert_not_called()
             self.assertEqual(self.invoke(*retry, *self.quota)["stage"], "passed")
             run.assert_called_once_with(target, edit.test, 17, 512, 8, cgroup_root=self.domain)
-            with (patch.object(worktrees, "branch_head", side_effect=[None, candidate]),
+            with (patch.object(worktrees, "branch_exists", return_value=False) as exists,
+                  patch.object(worktrees, "branch_head", return_value=candidate) as read_ref,
                   patch.object(worktrees, "integrate", return_value=candidate),
                   patch.object(worktrees, "publish") as publish):
                 result = self.invoke("integrate", "--branch", "trial", "--attempt", "edit", *self.quota)
+            exists.assert_called_once()
+            read_ref.assert_called_once()
             self.assertEqual(result["stage"], "integrated")
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args.kwargs["cgroup_root"], self.domain)

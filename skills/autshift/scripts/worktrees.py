@@ -29,11 +29,11 @@ _MANIFESTS = ContextVar("cycle_manifests", default=None)
 def inspection_scope():
     """Limit reuse to one synchronous edit cycle, including its joint checks."""
     manifests = _MANIFESTS.set({})
-    config = sources._CONFIG_CACHE.set({})
+    inspection = sources._INSPECTIONS.set({})
     try:
         yield
     finally:
-        sources._CONFIG_CACHE.reset(config)
+        sources._INSPECTIONS.reset(inspection)
         _MANIFESTS.reset(manifests)
 
 
@@ -67,7 +67,7 @@ def validate_paths(paths: list[str]) -> list[str]:
     return paths.copy()
 
 
-def _git(directory, *args, data=b"", missing=False):
+def _git(directory, *args, data=b"", missing=False, probe=False):
     git = shutil.which("git")
     if not git:
         raise ValueError("Git unavailable")
@@ -77,12 +77,16 @@ def _git(directory, *args, data=b"", missing=False):
                GIT_CONFIG_GLOBAL=os.devnull, GIT_LITERAL_PATHSPECS="1",
                GIT_AUTHOR_NAME="AutShift", GIT_COMMITTER_NAME="AutShift",
                GIT_AUTHOR_EMAIL="autshift@noreply.invalid", GIT_COMMITTER_EMAIL="autshift@noreply.invalid")
+    if probe:
+        env.update(LC_ALL="C", LANGUAGE="C")
     cmd = [os.path.abspath(git), "-C", str(directory), "-c", "core.hooksPath=" + os.devnull,
            "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
            "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false", "-c", "submodule.recurse=false"]
     result = subprocess.run([*cmd, *args], input=data, capture_output=True, env=env, timeout=60,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if missing and result.returncode == 1 and not result.stderr:
+    if probe:
+        return result
+    if missing and result.returncode == 1 and not result.stderr and not result.stdout:
         return None
     if result.returncode:
         raise ValueError("Git operation failed or conflicted, inspect the local worktree")
@@ -146,7 +150,7 @@ def confirm_descendant(repo: Path, ancestor: str, revision: str) -> str:
     return ancestor
 
 
-def _linked(root, target, revision):
+def _linked(root, target, revision, *, clean=False):
     """Check both directions of the linked worktree's administrative record."""
     target = _plain(target)
     pointer = _plain(target / ".git")
@@ -165,9 +169,18 @@ def _linked(root, target, revision):
         common_dir = _plain(common.decode("utf-8"))
     if admin.parent != common_dir / "worktrees":
         raise ValueError("worktree belongs to another repository")
-    back = _plain(admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+    backlink = _plain(admin / "gitdir")
+    back = backlink.read_text(encoding="utf-8").rstrip("\r\n")
     if _plain(admin / back) != pointer:
         raise ValueError("worktree back-pointer mismatch")
+    if clean:
+        # The final HEAD read after status and index inspection also proves
+        # detached identity, using the pointers just checked in both directions.
+        if (sources.git_candidate(target, for_edit=True, linked=(common_dir, admin)) != revision
+                or _plain(pointer).read_text(encoding="utf-8").rstrip("\r\n") != link
+                or _plain(backlink).read_text(encoding="utf-8").rstrip("\r\n") != back):
+            raise ValueError("expected the original detached worktree and revision")
+        return
     # --symbolic-full-name prints HEAD itself only in the detached case.
     actual = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir",
                   "--absolute-git-dir", "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD"
@@ -242,9 +255,7 @@ def _checkout(root, target, revision):
         raise ValueError("expected a new worktree outside the source checkout")
     target.mkdir(parents=True, exist_ok=False)
     _git(root, "worktree", "add", "--quiet", "--detach", "--", str(target), revision)
-    _linked(root, target, revision)
-    if base(target) != revision:
-        raise ValueError("worktree checkout did not match the source")
+    _linked(root, target, revision, clean=True)
 
 
 def _commit(root, target, revision, before, allowed, message):
@@ -367,8 +378,8 @@ def verify_saved(repo: Path, target: Path, revision: str, commit: str) -> None:
     """Revalidate an idle snapshot before the first approved check can use it."""
     root, target = _source(repo, revision), _plain(target)
     _direct_children(root, revision, [commit])
-    _linked(root, target, commit)
-    if base(target) != commit or set(_files(target)) != _manifest(target, commit).keys():
+    _linked(root, target, commit, clean=True)
+    if set(_files(target)) != _manifest(target, commit).keys():
         raise ValueError("saved worktree changed while checks were queued")
 
 
@@ -414,6 +425,24 @@ def _ref(branch):
 
 
 @_safe
+def branch_exists(repo: Path, branch: str) -> bool:
+    """Test name occupancy without resolving symbolic refs or peeling objects."""
+    root, ref = _plain(repo), _ref(branch)
+    result = _git(root, "show-ref", "--exists", ref, probe=True)
+    if result.returncode == 129:
+        # Older Git lacks --exists. A dangling symref or a missing object
+        # still occupies the name. Never use the peeled commit as this test.
+        return (_git(root, "symbolic-ref", "--quiet", ref, missing=True) is not None
+                or _git(root, "rev-parse", "--quiet", "--verify", ref, missing=True) is not None)
+    if result.returncode == 0:
+        return True
+    if (result.returncode == 2 and not result.stdout
+            and result.stderr.rstrip(b"\r\n") in (b"", b"error: reference does not exist")):
+        return False
+    raise ValueError("cannot verify integration branch availability")
+
+
+@_safe
 def branch_head(repo: Path, branch: str) -> str | None:
     root, ref = _plain(repo), _ref(branch)
     if _git(root, "symbolic-ref", "--quiet", ref, missing=True) is not None:
@@ -428,12 +457,12 @@ def publish(repo: Path, target: Path, revision: str, commit: str, branch: str) -
     root = _source(repo, revision)
     _linked(root, target, _oid(commit))
     _direct_children(root, revision, [commit])
-    if base(target) != commit or branch_head(root, branch) is not None:
-        raise ValueError("candidate changed or branch already exists")
+    if branch_exists(root, branch):
+        raise ValueError("integration branch already exists")
     # Git accepts worktrees/<id>/HEAD for reads but not as a transaction ref.
     # Recheck the detached candidate, then verify the source HEAD and create a
     # missing branch together. The checked-out files themselves are not locked.
-    _linked(root, target, commit)
+    _linked(root, target, commit, clean=True)
     commands = f"verify HEAD\0{revision}\0option no-deref\0create {ref}\0{commit}\0"
     _git(root, "update-ref", "--stdin", "-z", data=commands.encode("utf-8"))
     return ref

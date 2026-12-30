@@ -46,12 +46,101 @@ class InspectionTests(unittest.TestCase):
             for _ in range(2):
                 calls.reset_mock()
                 with wt.inspection_scope():
-                    for root in (self.repo, self.worker, self.repo):
+                    for root in (self.repo, self.worker, self.repo, self.worker):
                         self.assertEqual(wt.base(root), self.head)
                 commands = [call.args[0] for call in calls.call_args_list]
                 self.assertEqual(sum("config" in argv for argv in commands), 1)
-                for command in ("status", "ls-files", "rev-parse"):
-                    self.assertEqual(sum(command in argv for argv in commands), 3)
+                for command in ("status", "rev-parse"):
+                    self.assertEqual(sum(command in argv for argv in commands), 4)
+                inspected = [Path(argv[argv.index("-C") + 1]) for argv in commands if "ls-files" in argv]
+                self.assertEqual(inspected, [self.repo, self.worker])
+
+    def test_linked_index_flag_change_is_not_hidden_by_unchanged_common_index(self):
+        self.git("worktree", "add", "-q", "--detach", str(self.worker), self.head)
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.head)
+            self.assertEqual(wt.base(self.worker), self.head)
+            self.git("update-index", "--skip-worktree", "file", cwd=self.worker)
+            self.assertEqual(wt.base(self.repo), self.head)
+            with self.assertRaisesRegex(ValueError, "hides"):
+                wt.base(self.worker)
+
+    def test_index_bytes_rechecked_even_at_same_size_and_mtime(self):
+        index = self.repo / ".git/index"
+        # Invalidate any cache-tree extension before comparing the two sizes.
+        self.git("update-index", "--assume-unchanged", "file")
+        hidden = index.read_bytes()
+        self.git("update-index", "--no-assume-unchanged", "file")
+        original = index.read_bytes()
+        self.assertTrue(original.startswith(b"DIRC\x00\x00\x00\x02"))
+        info = index.stat()
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.head)
+            # Replay a genuine Git index in place, preserving even the file ID.
+            index.write_bytes(hidden)
+            os.utime(index, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertNotEqual(index.read_bytes(), original)
+            self.assertTrue(os.path.samestat(index.stat(), info))
+            self.assertEqual(index.stat().st_size, info.st_size)
+            self.assertEqual(index.stat().st_mtime_ns, info.st_mtime_ns)
+            with self.assertRaisesRegex(ValueError, "hides"):
+                wt.base(self.repo)
+
+    def test_warm_index_still_checks_head_after_status(self):
+        self.git("commit", "--allow-empty", "-qm", "other")
+        other = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "HEAD", self.head, other)
+
+        def intervene(argv, **kwargs):
+            result = self.run_git(argv, **kwargs)
+            if "status" in argv:
+                self.git("update-ref", "HEAD", other, self.head)
+            return result
+
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.head)
+            with patch.object(subprocess, "run", side_effect=intervene) as calls, \
+                    self.assertRaisesRegex(ValueError, "HEAD changed"):
+                wt.base(self.repo)
+            self.assertFalse(any("ls-files" in c.args[0] for c in calls.call_args_list))
+
+    def test_index_changed_after_listing_is_never_certified(self):
+        def intervene(argv, **kwargs):
+            result = self.run_git(argv, **kwargs)
+            if "ls-files" in argv:
+                self.git("update-index", "--assume-unchanged", "file")
+            return result
+
+        with wt.inspection_scope():
+            with patch.object(subprocess, "run", side_effect=intervene), \
+                    self.assertRaisesRegex(ValueError, "index"):
+                wt.base(self.repo)
+            with self.assertRaisesRegex(ValueError, "hides"):
+                wt.base(self.repo)
+
+    def assert_repeated_listing(self, root):
+        with wt.inspection_scope(), patch.object(subprocess, "run", wraps=self.run_git) as calls:
+            for _ in range(2):
+                self.assertEqual(wt.base(root), self.head)
+        self.assertEqual(sum("ls-files" in c.args[0] for c in calls.call_args_list), 2)
+
+    def test_unscoped_checks_do_not_use_previous_index(self):
+        with wt.inspection_scope():
+            self.assertEqual(wt.base(self.repo), self.head)
+        with patch.object(subprocess, "run", wraps=self.run_git) as calls:
+            self.assertEqual(wt.base(self.repo), self.head)
+            self.assertEqual(wt.base(self.repo), self.head)
+        self.assertEqual(sum("ls-files" in c.args[0] for c in calls.call_args_list), 2)
+
+    def test_split_index_and_version_four_always_use_git(self):
+        index = self.repo / ".git/index"
+        self.git("update-index", "--split-index")
+        self.assertIn(b"link", index.read_bytes())
+        self.assertTrue(any(index.parent.glob("sharedindex.*")))
+        self.assert_repeated_listing(self.repo)
+        self.git("update-index", "--no-split-index", "--index-version=4")
+        self.assertTrue(index.read_bytes().startswith(b"DIRC\x00\x00\x00\x04"))
+        self.assert_repeated_listing(self.repo)
 
     def test_same_size_and_mtime_cannot_hide_new_driver(self):
         config = self.repo / ".git/config"
@@ -73,6 +162,7 @@ class InspectionTests(unittest.TestCase):
         extra = self.repo / ".git/extra.config"
         extra.write_bytes(b"")
         self.git("config", "includeIf.onbranch:alternate.path", extra.name)
+        self.assert_repeated_listing(self.repo)
         with wt.inspection_scope():
             self.assertEqual(wt.base(self.repo), self.head)
             self.git("switch", "-qc", "alternate")
@@ -86,6 +176,7 @@ class InspectionTests(unittest.TestCase):
     def test_worktree_config_is_never_covered_by_main_checkout(self):
         self.git("config", "extensions.worktreeConfig", "true")
         self.git("worktree", "add", "-q", "--detach", str(self.worker), self.head)
+        self.assert_repeated_listing(self.worker)
         with wt.inspection_scope():
             self.assertEqual(wt.base(self.repo), self.head)
             self.assertEqual(wt.base(self.worker), self.head)

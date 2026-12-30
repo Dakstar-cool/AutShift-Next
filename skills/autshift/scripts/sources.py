@@ -49,10 +49,10 @@ def read_turn(path: Path, *, thread: str, turn: str) -> str:
     return status
 
 
-# A single combined cycle can see the same local config from several checkouts.
-# Never reuse the contents of any file based on timestamp, size or inode alone.
+# Only one synchronous edit cycle can share observations. Compare exact
+# contents, never timestamps, sizes or inode numbers in lieu of their bytes.
 _EDIT_INPUTS = _EDIT_CONFIG + r"|^(include|includeif|extensions)\."
-_CONFIG_CACHE = ContextVar("edit_config", default=None)
+_INSPECTIONS = ContextVar("cycle_inspections", default=None)
 
 
 def _small_file(path, limit):
@@ -68,7 +68,7 @@ def _config_snapshot(root):
     try:
         marker = root / ".git"
         if marker.is_dir():
-            common = marker
+            admin = common = marker
         else:
             pointer = _small_file(marker, 32768)
             if not pointer or not pointer.startswith(b"gitdir: "):
@@ -86,22 +86,23 @@ def _config_snapshot(root):
                 or os.path.lexists(common / "commondir")):
             return None
         data = _small_file(common / "config", 65536)
-        return (common, data) if data else None
+        return (common, data, admin) if data else None
     except (OSError, RuntimeError, ValueError):
         return None
 
 
 def _edit_config(root, run):
-    cache = _CONFIG_CACHE.get()
+    cache = _INSPECTIONS.get()
     snapshot = _config_snapshot(root) if cache is not None else None
-    if snapshot and cache.get("verified") == snapshot:
-        return b"core.repositoryformatversion\0"
+    if snapshot and cache.get("verified") == snapshot[:2]:
+        return b"core.repositoryformatversion\0", snapshot
     # Ask Git itself to identify included files (even inactive conditional
     # includes) and worktree-specific settings. Never cache those layouts.
     keys = run("config", "--null", "--name-only", "--get-regexp",
                _EDIT_INPUTS if snapshot else _EDIT_CONFIG, missing_ok=True)
     if snapshot and keys == b"core.repositoryformatversion\0" and snapshot == _config_snapshot(root):
-        cache["verified"] = snapshot
+        cache["verified"] = snapshot[:2]  # The config is shared, the index is per checkout.
+        return keys, snapshot
     if keys:
         if not keys.endswith(b"\0"):
             raise ValueError("unconfirmed Git configuration")
@@ -109,11 +110,36 @@ def _edit_config(root, run):
                  if not name.startswith((b"include.", b"includeif.", b"extensions."))]
         if not set(names) <= _ROOT_KEYS:
             raise ValueError("external Git filters or merge drivers are unsupported")
-        return b"".join(name + b"\0" for name in names)
-    return keys
+        keys = b"".join(name + b"\0" for name in names)
+    return keys, None
 
 
-def git_candidate(path: Path, *, for_edit=False) -> str:
+def _index_bytes(admin):
+    """Only self-contained, ordinary v2 indexes. Never interpret entries here."""
+    try:
+        index = admin / "index"
+        if index.is_symlink() or index.is_junction() or index.stat().st_nlink != 1:
+            return None
+        data = _small_file(index, 2**20)
+    except (OSError, RuntimeError):
+        return None
+    # Reject possible split and sparse extension markers anywhere, even
+    # inside a pathname. False positives only cost a normal Git inspection.
+    if (data and len(data) >= 32 and data.startswith(b"DIRC\0\0\0\2")
+            and b"link" not in data and b"sdir" not in data):
+        return data
+    return None
+
+
+def _visible_index(run):
+    entries = run("ls-files", "--cached", "-v", "-z").split(b"\0")
+    # With --cached -v an ordinary visible stage-zero entry starts with H.
+    # Reject S, lowercase tags, unmerged paths and malformed output.
+    if entries.pop() or any(not entry.startswith(b"H ") or len(entry) < 3 for entry in entries):
+        raise ValueError("Git index hides tracked paths")
+
+
+def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
     """Observe a clean checkout without locking out later edits."""
     git = shutil.which("git")
     if not git:
@@ -156,18 +182,21 @@ def git_candidate(path: Path, *, for_edit=False) -> str:
         return output[0].decode("ascii")
 
     status = ("-z", "--untracked-files=all", "--ignore-submodules=none")
+    index = None
     if for_edit:
         # Never let a broken .git fall through to a containing repository. A
         # path-list separator in the ceiling needs an explicit root check.
         ceiling = str(root.parent)
         if os.pathsep not in ceiling:
             env["GIT_CEILING_DIRECTORIES"] = ceiling
-        keys = _edit_config(root, run)
+        keys, snapshot = _edit_config(root, run)
         # A normal local config identifies both a main checkout and a linked
         # worktree. Check an unusual or redirected root before touching files.
         prior = None
         if keys != b"core.repositoryformatversion\0" or os.pathsep in ceiling:
             prior = head("--show-prefix", "--show-toplevel")
+        elif snapshot:
+            index = _index_bytes(snapshot[2])
         clean = _CLEAN_STATUS.fullmatch(run("status", "--porcelain=v2", "--branch",
                                             "--no-ahead-behind", "--no-show-stash", *status))
         if not clean:
@@ -179,16 +208,34 @@ def git_candidate(path: Path, *, for_edit=False) -> str:
         before = head("--show-prefix")
         if run("config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$", missing_ok=True):
             raise ValueError("Git clean filters are unsupported")
-    tracked = run("ls-files", "--cached", "-v", "-z")
-    entries = tracked.split(b"\0")
-    # With --cached -v an ordinary visible stage-zero entry starts with H.
-    # Reject S, lowercase tags, unmerged paths and malformed output.
-    if entries.pop() or any(not entry.startswith(b"H ") or len(entry) < 3 for entry in entries):
-        raise ValueError("Git index hides tracked paths")
+    if index is not None:
+        visibility = _INSPECTIONS.get().setdefault("visible", {})
+        proof = (snapshot, index)
+    if index is None or visibility.get(root) != proof:
+        _visible_index(run)
     if not for_edit and run("status", "--porcelain=v1", *status):
         raise ValueError("Git checkout is not clean")
     # Keep a separate commit-type and checkout-root check after the index read.
-    after = head("--show-prefix") if for_edit else head()
+    if linked is None:
+        after = head("--show-prefix") if for_edit else head()
+    else:
+        after = _linked_head(run, root, *linked)
     if after != before:
         raise ValueError("Git HEAD changed during inspection")
+    if index is not None:
+        if _config_snapshot(root) != snapshot or _index_bytes(snapshot[2]) != index:
+            raise ValueError("Git index or configuration changed during inspection")
+        if root in visibility or len(visibility) < 3:
+            visibility[root] = proof
     return before
+
+
+def _linked_head(run, root, common, admin):
+    """Verify root, repository, worktree and detached commit in a single observation."""
+    rows = run("rev-parse", "--show-prefix", "--path-format=absolute", "--git-common-dir",
+               "--absolute-git-dir", "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name",
+               "HEAD").splitlines()
+    if (len(rows) != 6 or rows[0] or rows[5] != b"HEAD" or not re.fullmatch(_OID, rows[4])
+            or tuple(Path(os.fsdecode(path)) for path in rows[1:4]) != (common, admin, root)):
+        raise ValueError("expected the original detached worktree and revision")
+    return rows[4].decode("ascii")

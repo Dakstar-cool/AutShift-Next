@@ -130,7 +130,7 @@ Use `start --drain` or `serve --drain` to exit as soon as the [batch finishes](s
 
 For one independent task, [run an approved edit in one command](skills/autshift/references/execution.md#run-one-approved-edit-in-one-command). `edit_cycle.py` uses a new private ledger and one Python coordinator for submission, editing, checks and integration. Authorize the edit, trusted tests and new local `autshift/NAME` branch explicitly. Each test file still runs in a separate process, first on the edit and again on the integration candidate. The command never pushes.
 
-Within one cycle the coordinator reuses separate SQLite connections for reads and writes and avoids repeated Git queries for unchanged inputs. It still checks the live checkout before integration. [Compare two versions offline](skills/autshift/references/execution.md#measure-coordinator-overhead-offline) to measure Git launches, integration time and total time with the same edit and tests.
+Within one cycle the coordinator reuses separate SQLite connections for reads and writes. It can skip a repeated Git index visibility check when a supported index and its verified configuration match byte for byte. It still reads checkout status and `HEAD` on every inspection. [Compare two versions offline](skills/autshift/references/execution.md#measure-coordinator-overhead-offline) to see Git launches by subcommand, time spent in Git, integration time and total time for the same edit and tests.
 
 **Use trusted code.** Local tests run with your account permissions, including access to files and the network. The file list controls which changes can be integrated. Back up your idle ledger before enabling edits, parallel slots or adaptive dispatch, which upgrade it to schema 3.
 
