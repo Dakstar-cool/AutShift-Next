@@ -173,11 +173,12 @@ def _linked(root, target, revision, *, clean=False):
     back = backlink.read_text(encoding="utf-8").rstrip("\r\n")
     if _plain(admin / back) != pointer:
         raise ValueError("worktree back-pointer mismatch")
-    if clean:
-        # The final HEAD read after status and index inspection also proves
-        # detached identity, using the pointers just checked in both directions.
-        if (sources.git_candidate(target, for_edit=True, linked=(common_dir, admin)) != revision
-                or _plain(pointer).read_text(encoding="utf-8").rstrip("\r\n") != link
+    if clean or sources.known_detached(target, common_dir, admin, revision):
+        # The clean path always asks Git. A dirty worker may reuse only the
+        # detached identity checked at creation, with fresh HEAD and pointers.
+        if clean and sources.git_candidate(target, for_edit=True, linked=(common_dir, admin)) != revision:
+            raise ValueError("expected the original detached worktree and revision")
+        if (_plain(pointer).read_text(encoding="utf-8").rstrip("\r\n") != link
                 or _plain(backlink).read_text(encoding="utf-8").rstrip("\r\n") != back):
             raise ValueError("expected the original detached worktree and revision")
         return
@@ -424,10 +425,69 @@ def _ref(branch):
     return "refs/heads/autshift/" + branch
 
 
+_EMPTY_PACKED_REFS = b"# pack-refs with: peeled fully-peeled sorted \n"
+
+
+def _loose_branch_missing(path):
+    # Look up the exact spelling on disk so a case-insensitive filesystem
+    # also finds aliases. A dangling symlink is an entry, not a free name.
+    try:
+        parent = path.parent.lstat()
+    except FileNotFoundError:
+        return True
+    if (not stat.S_ISDIR(parent.st_mode)
+            or getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _branch_absent(root, ref):
+    """Prove absence only in a freshly verified, plain files-backend checkout."""
+    cache = sources._INSPECTIONS.get()
+    common = root / ".git"
+    if not cache or "verified" not in cache:
+        return False
+    snapshot = sources._config_snapshot(root)
+    if snapshot != (*cache["verified"], common):
+        return False
+    try:
+        for directory in (common, common / "objects", common / "refs", common / "refs/heads"):
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return False
+        head = sources._small_file(common / "HEAD", 256)
+        if not re.fullmatch(rb"(?:ref: refs/heads/[a-zA-Z0-9_-]{1,128}|[0-9a-f]{40})\n", head or b""):
+            return False
+        if not _loose_branch_missing(common / ref):
+            return False
+        # A normal clone can contain just Git's empty packed-refs header.
+        # Never interpret packed names or treat a read error as absence.
+        packed = common / "packed-refs"
+        try:
+            info = packed.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or sources._small_file(packed, len(_EMPTY_PACKED_REFS)) != _EMPTY_PACKED_REFS):
+                return False
+        return sources._config_snapshot(root) == snapshot and _loose_branch_missing(common / ref)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 @_safe
 def branch_exists(repo: Path, branch: str) -> bool:
     """Test name occupancy without resolving symbolic refs or peeling objects."""
     root, ref = _plain(repo), _ref(branch)
+    if _branch_absent(root, ref):
+        return False
     result = _git(root, "show-ref", "--exists", ref, probe=True)
     if result.returncode == 129:
         # Older Git lacks --exists. A dangling symref or a missing object

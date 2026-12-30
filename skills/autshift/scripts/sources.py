@@ -139,6 +139,62 @@ def _visible_index(run):
         raise ValueError("Git index hides tracked paths")
 
 
+def _head_inputs(snapshot, oid):
+    """Fingerprint a *loose* HEAD lookup, never infer a commit type from a filename."""
+    common, _, admin = snapshot
+    refs = common / "refs"
+    try:
+        # HEAD can also be ambiguous because of another ref with this name.
+        # Let rev-parse handle every such case, including inaccessible paths.
+        for name in ("HEAD", "heads/HEAD", "tags/HEAD", "remotes/HEAD"):
+            try:
+                (refs / name).lstat()
+            except FileNotFoundError:
+                continue
+            return None
+        packed = common / "packed-refs"
+        try:
+            packed.lstat()
+        except FileNotFoundError:
+            table = b""
+        else:
+            table = _small_file(packed, 65536)
+            if not table:
+                return None
+
+        # No ref chains, alternative backends or parsing of object data. Git
+        # validates the type, root and OID the first time we see these bytes.
+        head = _small_file(admin / "HEAD", 256)
+        value = oid.encode("ascii") + b"\n"
+        if head != value:
+            branch = re.fullmatch(rb"ref: refs/heads/([a-zA-Z0-9_-]{1,128})\n", head or b"")
+            if not branch:
+                return None
+            path = refs / "heads" / branch[1].decode("ascii")
+            if path.resolve(strict=True) != path or _small_file(path, 65) != value:
+                return None
+        obj = common / "objects" / oid[:2] / oid[2:]
+        if obj.resolve(strict=True) != obj:
+            return None
+        raw = _small_file(obj, 65536)
+        if raw:
+            return snapshot, oid, head, table, raw
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def known_detached(root, common, admin, revision):
+    """Revalidate a detached identity for a potentially dirty worker, never its files."""
+    cache = _INSPECTIONS.get()
+    saved = cache and cache.get("detached", {}).get(root)
+    if not saved or saved[1] != revision:
+        return False
+    snapshot = _config_snapshot(root)
+    return (snapshot == saved[0] and (snapshot[0], snapshot[2]) == (common, admin)
+            and _head_inputs(snapshot, revision) == saved and _config_snapshot(root) == snapshot)
+
+
 def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
     """Observe a clean checkout without locking out later edits."""
     git = shutil.which("git")
@@ -215,11 +271,18 @@ def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
         _visible_index(run)
     if not for_edit and run("status", "--porcelain=v1", *status):
         raise ValueError("Git checkout is not clean")
-    # Keep a separate commit-type and checkout-root check after the index read.
-    if linked is None:
-        after = head("--show-prefix") if for_edit else head()
-    else:
+    # Re-read HEAD *after* status and the index. Only reuse Git's commit-type
+    # and root check for identical observed inputs in this checkout. Linked
+    # checkout creation, queued checks and final publication always ask Git.
+    inputs = _head_inputs(snapshot, before) if index is not None else None
+    if inputs:
+        heads = _INSPECTIONS.get().setdefault("heads", {})
+    if linked is not None:
         after = _linked_head(run, root, *linked)
+    elif inputs and heads.get(root) == inputs:
+        after = before
+    else:
+        after = head("--show-prefix") if for_edit else head()
     if after != before:
         raise ValueError("Git HEAD changed during inspection")
     if index is not None:
@@ -227,6 +290,13 @@ def git_candidate(path: Path, *, for_edit=False, linked=None) -> str:
             raise ValueError("Git index or configuration changed during inspection")
         if root in visibility or len(visibility) < 3:
             visibility[root] = proof
+        if inputs and (root in heads or len(heads) < 3):
+            if inputs != _head_inputs(snapshot, before):
+                raise ValueError("Git HEAD changed during inspection")
+            heads[root] = inputs
+            if (linked == (snapshot[0], snapshot[2])
+                    and inputs[2] == before.encode("ascii") + b"\n"):
+                _INSPECTIONS.get().setdefault("detached", {})[root] = inputs
     return before
 
 

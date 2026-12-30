@@ -41,6 +41,70 @@ class LocalRefs(unittest.TestCase):
         wt._git(self.repo, "-c", "init.defaultRefFormat=files", "init", "-q", "-b", "main")
         self.ref = "refs/heads/autshift/demo"
 
+    def verified_scope(self):
+        wt._git(self.repo, "commit", "-qm", "base", "--allow-empty")
+        self.enterContext(wt.inspection_scope())
+        return wt.base(self.repo)
+
+    def test_scoped_absence_requires_verified_config_and_rechecks_live_entries(self):
+        with wt.inspection_scope(), patch.object(wt, "_git", wraps=wt._git) as calls:
+            self.assertFalse(wt.branch_exists(self.repo, "demo"))
+            self.assertEqual(calls.call_args_list[0].args[1], "show-ref")
+        head = self.verified_scope()
+        marker = self.repo / ".git" / self.ref
+        with patch.object(wt, "_git", wraps=wt._git) as calls:
+            self.assertFalse(wt.branch_exists(self.repo, "demo"))
+            marker.parent.mkdir()
+            (self.repo / ".git/packed-refs").write_bytes(b"# pack-refs with: peeled fully-peeled sorted \n")
+            self.assertFalse(wt.branch_exists(self.repo, "demo"))
+            calls.assert_not_called()
+            marker.write_bytes(b"ref: refs/heads/missing\n")
+            self.assertTrue(wt.branch_exists(self.repo, "demo"))
+            marker.write_bytes(b"a" * 40 + b"\n")
+            self.assertTrue(wt.branch_exists(self.repo, "demo"))
+            marker.write_bytes(b"invalid\n")
+            with self.assertRaises(ValueError):
+                wt.branch_exists(self.repo, "demo")
+            marker.write_bytes(head.encode("ascii") + b"\n")
+            self.assertEqual(wt.branch_exists(self.repo, "DEMO"), marker.with_name("DEMO").exists())
+            self.assertGreaterEqual(sum(c.args[1] == "show-ref" for c in calls.call_args_list), 3)
+
+    def test_invalid_head_after_base_cannot_confirm_absence(self):
+        self.verified_scope()
+        (self.repo / ".git/HEAD").write_bytes(b"invalid\n")
+        failure = subprocess.CompletedProcess([], 128, b"", b"fatal")
+        with patch.object(wt, "_git", return_value=failure) as calls:
+            with self.assertRaisesRegex(ValueError, "availability"):
+                wt.branch_exists(self.repo, "demo")
+            self.assertEqual(calls.call_args.args[1], "show-ref")
+
+    def test_scoped_absence_falls_back_for_packed_refs(self):
+        head = self.verified_scope()
+        wt._git(self.repo, "update-ref", self.ref, head)
+        wt._git(self.repo, "pack-refs", "--all")
+        with patch.object(wt, "_git", wraps=wt._git) as calls:
+            self.assertTrue(wt.branch_exists(self.repo, "demo"))
+            self.assertFalse(wt.branch_exists(self.repo, "other"))
+            self.assertEqual(sum(c.args[1] == "show-ref" for c in calls.call_args_list), 2)
+
+    def test_changed_config_and_unreadable_refs_defer_to_git(self):
+        self.verified_scope()
+        config = self.repo / ".git/config"
+        original = wt._loose_branch_missing
+
+        def intervene(path):
+            config.write_bytes(config.read_bytes() + b"\n")
+            return original(path)
+
+        with patch.object(wt, "_git", wraps=wt._git) as calls:
+            with patch.object(wt, "_loose_branch_missing", side_effect=PermissionError):
+                self.assertFalse(wt.branch_exists(self.repo, "demo"))
+            with patch.object(wt, "_loose_branch_missing", side_effect=intervene) as probe:
+                self.assertFalse(wt.branch_exists(self.repo, "demo"))
+                probe.assert_called_once()
+            self.assertFalse(wt.branch_exists(self.repo, "demo"))
+            self.assertEqual(sum(c.args[1] == "show-ref" for c in calls.call_args_list), 3)
+
     def test_missing_and_dangling_symbolic_refs_are_distinct(self):
         with patch.object(wt, "_git", wraps=wt._git) as calls:
             self.assertFalse(wt.branch_exists(self.repo, "demo"))

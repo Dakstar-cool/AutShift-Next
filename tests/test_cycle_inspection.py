@@ -50,8 +50,9 @@ class InspectionTests(unittest.TestCase):
                         self.assertEqual(wt.base(root), self.head)
                 commands = [call.args[0] for call in calls.call_args_list]
                 self.assertEqual(sum("config" in argv for argv in commands), 1)
-                for command in ("status", "rev-parse"):
-                    self.assertEqual(sum(command in argv for argv in commands), 4)
+                self.assertEqual(sum("status" in argv for argv in commands), 4)
+                roots = [Path(argv[argv.index("-C") + 1]) for argv in commands if "rev-parse" in argv]
+                self.assertEqual(roots, [self.repo, self.worker])
                 inspected = [Path(argv[argv.index("-C") + 1]) for argv in commands if "ls-files" in argv]
                 self.assertEqual(inspected, [self.repo, self.worker])
 
